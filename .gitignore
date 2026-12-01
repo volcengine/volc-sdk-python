@@ -5,3 +5,85 @@ build/
 dist/
 .vscode/
 *.egg-info/
+.DS_Store
+
+# OS
+Thumbs.db
+
+# IDE
+.project
+.classpath
+.sts4-cache/
+.history/
+.settings
+
+# Temporary files & Caches
+.tmp/
+.cache/
+*.cache
+.php_cs.cache
+.swp
+
+# Local environment variables
+.env
+.env.*
+!.env.example
+!.env.template
+
+# Log files
+*.log
+logs/
+nohup.out
+npm-debug.log*
+yarn-debug.log*
+pytestdebug.log
+
+# Package Files
+*.jar
+*.war
+*.zip
+*.tar.gz
+*.rar
+*.tar
+*.gz
+*.bz2
+*.xz
+*.tgz
+
+# Unit test / coverage reports
+htmlcov/
+.tox/
+.coverage
+.coverage.*
+nosetests.xml
+coverage.xml
+*.cover
+.hypothesis/
+.python-version
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+## Virtual environments
+.venv/
+env/
+ENV/
+
+## Distribution packaging
+.Python
+develop-eggs/
+downloads/
+eggs/
+wheels/
+.eggs/
+*.egg
+
+## Installer logs
+pip-log.txt
+pip-delete-this-directory.txt
+
+# vscode devcontainer
+.devcontainer
+.trae

@@ -1,0 +1,379 @@
+# Release workflow (Python SDK, PyPI). Generated from a shared template: only the env block below
+# differs between repositories.
+#
+# Secrets (prefer the release Environment; existing repository Secrets also work):  PYPI_API_TOKEN  (a project-scoped PyPI token; switching to PyPI
+#   "trusted publishing" later removes the need for it).
+# Approval: the publish job uses the "release" Environment; add required reviewers to it in the
+#   repository settings to get a manual confirmation before anything irreversible happens.
+name: release
+
+on:
+  push:
+    tags: [ 'v[0-9]*' ]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to recover (select the same tag as workflow ref), for example v1.0.1'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG_PREFIX: 'v'
+  CHANGELOG_FILE: 'Changelog'
+  PY_VERSION_FILE: 'volcengine/__init__.py'
+  PYPI_NAME: 'volcengine'
+
+jobs:
+  verify:
+    if: github.repository == 'volcengine/volc-sdk-python'
+    name: verify tag, version and package
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      version: ${{ steps.v.outputs.version }}
+      sha: ${{ steps.v.outputs.sha }}
+      wheel_sha256: ${{ steps.package.outputs.wheel_sha256 }}
+      sdist_sha256: ${{ steps.package.outputs.sdist_sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Pin the tag commit
+        id: v
+        shell: bash
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          if ! [[ "$TAG" =~ ^${TAG_PREFIX}(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Expected a tag of the form ${TAG_PREFIX}X.Y.Z"
+            exit 1
+          fi
+          sha="$(git rev-parse --verify "refs/tags/$TAG^{commit}")"
+          # Recovery, like a tag-push run, must start from the existing tag itself.
+          [[ "$GITHUB_REF" == "refs/tags/$TAG" && "$sha" == "$EVENT_SHA" ]]
+          git checkout --detach "$sha"
+          printf 'tag=%s\nversion=%s\nsha=%s\n' "$TAG" "${TAG#"$TAG_PREFIX"}" "$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Code version must equal the tag
+        shell: bash
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          path = Path(os.environ["PY_VERSION_FILE"])
+          # Match the same single/double-quoted version forms accepted by Codebase CI.
+          matches = re.findall(r'^VERSION[ \t]*=[ \t]*[\'\"]v?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?=[\'\"])',
+                               path.read_text(encoding="utf-8"), re.MULTILINE)
+          if matches != [os.environ["VERSION"]]:
+              raise SystemExit(f"::error::{path} does not contain exactly the SDK version {os.environ['VERSION']}")
+          PY
+
+      - name: Changelog has an entry for this version
+        if: env.CHANGELOG_FILE != ''
+        shell: bash
+        env:
+          TAG: ${{ steps.v.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          lines = Path(os.environ["CHANGELOG_FILE"]).read_text(encoding="utf-8").splitlines()
+          heading = re.compile(r"\d{4}-\d{2}-\d{2} Bumped to version " + re.escape(tag))
+          if not any(heading.fullmatch(line) for line in lines):
+              raise SystemExit("::error::Changelog is missing the exact release version")
+          PY
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.11'
+
+      - name: Build and check the distribution
+        id: package
+        shell: bash
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+          python -m twine check dist/*
+          python - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+          from packaging.utils import canonicalize_name, parse_sdist_filename, parse_wheel_filename
+          from packaging.version import Version
+
+          expected = (canonicalize_name(os.environ["PYPI_NAME"]), Version(os.environ["VERSION"]))
+          artifacts = Path("dist")
+          wheel, = artifacts.glob("*.whl")
+          sdist, = artifacts.glob("*.tar.gz")
+          if set(artifacts.iterdir()) != {wheel, sdist} or not all(p.is_file() and not p.is_symlink() for p in (wheel, sdist)):
+              raise SystemExit("::error::Unexpected files in the Python distribution directory")
+          if parse_wheel_filename(wheel.name)[:2] != expected or parse_sdist_filename(sdist.name) != expected:
+              raise SystemExit(f"Built distributions do not match {expected[0]} {expected[1]}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("wheel_sha256=" + hashlib.sha256(wheel.read_bytes()).hexdigest(), file=output)
+              print("sdist_sha256=" + hashlib.sha256(sdist.read_bytes()).hexdigest(), file=output)
+          PY
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    name: upload to PyPI
+    needs: verify
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.repository == 'volcengine/volc-sdk-python'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: release
+    steps:
+      - name: Confirm the GitHub tag still points to the verified commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          RELEASE_SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          remote_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object | select(.type == "commit") | .sha')"
+          [[ "$remote_sha" == "$RELEASE_SHA" ]]
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist
+          path: dist/
+
+      - name: Verify downloaded Python distribution hashes
+        shell: bash
+        env:
+          WHEEL_SHA256: ${{ needs.verify.outputs.wheel_sha256 }}
+          SDIST_SHA256: ${{ needs.verify.outputs.sdist_sha256 }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import re
+          from pathlib import Path
+
+          directory = Path("dist")
+          wheel, = directory.glob("*.whl")
+          sdist, = directory.glob("*.tar.gz")
+          if set(directory.iterdir()) != {wheel, sdist}:
+              raise SystemExit("::error::Unexpected downloaded Python distributions")
+          for file, key in ((wheel, "WHEEL_SHA256"), (sdist, "SDIST_SHA256")):
+              expected = os.environ[key]
+              if (not file.is_file() or file.is_symlink() or not re.fullmatch("[0-9a-f]{64}", expected)
+                      or hashlib.sha256(file.read_bytes()).hexdigest() != expected):
+                  raise SystemExit("::error::Downloaded Python artifact differs from the verified build")
+          PY
+
+      - name: Check artifacts already on PyPI before retrying the upload
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import io
+          import json
+          import os
+          import re
+          import tarfile
+          from email.parser import BytesParser
+          from hashlib import sha256
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.parse import urlsplit
+          from urllib.request import urlopen
+          from zipfile import ZipFile
+
+          def dependencies(metadata):
+              return sorted(re.sub(r" \(([^()]*)\)(?=\s*(?:;|$))", r"\1", value)
+                            for value in metadata.get_all("Requires-Dist", []))
+
+          def payload(stream, kind):
+              files = {}
+              if kind == "bdist_wheel":
+                  with ZipFile(stream) as archive:
+                      for entry in archive.infolist():
+                          section, _, name = entry.filename.partition("/")
+                          if not entry.is_dir() and not section.endswith(".dist-info"):
+                              files[entry.filename] = sha256(archive.read(entry)).digest()
+                          elif section.endswith(".dist-info") and name == "METADATA":
+                              metadata = BytesParser().parsebytes(archive.read(entry))
+                  return (files, metadata.get("Requires-Python"), dependencies(metadata),
+                          sorted(metadata.get_all("Provides-Extra", [])))
+              with tarfile.open(fileobj=stream, mode="r:gz") as archive:
+                  for entry in archive:
+                      _, _, name = entry.name.partition("/")
+                      section = name.split("/", 1)[0]
+                      # Older setuptools did not put dependencies in the generated PKG-INFO.
+                      if entry.isfile() and name and name != "PKG-INFO" and not section.endswith(".egg-info"):
+                          with archive.extractfile(entry) as file:
+                              files[name] = sha256(file.read()).digest()
+              return files
+
+          name, version = os.environ["PYPI_NAME"], os.environ["VERSION"]
+          try:
+              with urlopen(f"https://pypi.org/pypi/{name}/{version}/json", timeout=30) as response:
+                  release = json.load(response)
+          except HTTPError as exc:
+              if exc.code == 404:
+                  raise SystemExit(0)
+              raise
+
+          def canonical_name(name):
+              return re.sub(r"[-_.]+", "-", name).lower()
+
+          if (canonical_name(release["info"]["name"]) != canonical_name(name)
+                  or release["info"]["version"] != version):
+              raise SystemExit("::error::PyPI returned metadata for a different SDK release")
+          for kind, pattern in (("sdist", "*.tar.gz"), ("bdist_wheel", "*.whl")):
+              artifact, = Path("dist").glob(pattern)
+              with artifact.open("rb") as stream:
+                  expected = payload(stream, kind)
+              for entry in release["urls"]:
+                  if entry["packagetype"] != kind:
+                      continue
+                  url = urlsplit(entry["url"])
+                  if (url.scheme, url.netloc) != ("https", "files.pythonhosted.org"):
+                      raise SystemExit("::error::Unexpected PyPI artifact download host")
+                  with urlopen(entry["url"], timeout=60) as response:
+                      downloaded = io.BytesIO(response.read())
+                  if payload(downloaded, kind) != expected:
+                      raise SystemExit(f"::error::PyPI already has this version with a different {kind} payload")
+          PY
+
+      - name: Check publishing credentials
+        shell: bash
+        env:
+          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          : "${PYPI_API_TOKEN:?missing secret PYPI_API_TOKEN}"
+
+      - name: Upload
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true
+
+  github-release:
+    name: create GitHub Release
+    needs: [ verify, publish ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+
+      - name: Extract release notes
+        shell: bash
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          changelog = os.environ["CHANGELOG_FILE"]
+          notes = []
+          collecting = False
+          heading = re.compile(r"\d{4}-\d{2}-\d{2} Bumped to version (v[0-9]+\.[0-9]+\.[0-9]+)")
+          if changelog:
+              for line in Path(changelog).read_text(encoding="utf-8").splitlines():
+                  match = heading.fullmatch(line)
+                  if match:
+                      if collecting:
+                          break
+                      collecting = match[1] == tag
+                  elif collecting:
+                      notes.append(line)
+          # A blank line directly below a historical heading is not the end of the entry.
+          output = "\n".join(notes).strip() or tag
+          (Path(os.environ["RUNNER_TEMP"]) / "release-notes.md").write_text(output + "\n", encoding="utf-8")
+          PY
+
+      - name: Create the GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          RELEASE_SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          remote_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object | select(.type == "commit") | .sha')"
+          if [[ "$remote_sha" != "$RELEASE_SHA" ]]; then
+            echo "::error::GitHub tag does not point to the verified commit"
+            exit 1
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md" --verify-tag
+          fi
+          release="$(gh release view "$TAG" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease')"
+          [[ "$release" == false ]]
+
+  verify-registry:
+    name: wait until PyPI serves this version
+    needs: [ verify, publish, github-release ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - name: Poll PyPI
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          url="https://pypi.org/pypi/${PYPI_NAME}/${VERSION}/json"
+          for i in $(seq 1 30); do
+            if artifacts="$(curl -fsS -m 30 "$url" | python3 -c '
+          import json, os, sys
+          from urllib.parse import urlsplit
+
+          release = json.load(sys.stdin)
+          if release["info"]["version"] != os.environ["VERSION"]:
+              sys.exit(1)
+          downloads = {}
+          for artifact in release["urls"]:
+              url = urlsplit(artifact["url"])
+              if (url.scheme == "https" and url.netloc == "files.pythonhosted.org"
+                      and artifact["yanked"] is False and artifact["size"] > 0):
+                  downloads[artifact["packagetype"]] = artifact["url"]
+          required = ("bdist_wheel", "sdist")
+          if not all(kind in downloads for kind in required):
+              sys.exit(1)
+          print(*(downloads[kind] for kind in required), sep="\n")
+          ')"; then
+              mapfile -t urls <<< "$artifacts"
+              if curl --fail-early -fsSI -m 30 "${urls[@]}" >/dev/null; then
+                echo "wheel and source distribution are available: $url"; exit 0
+              fi
+            fi
+            echo "not yet available ($i/30), retrying in 30s"; sleep 30
+          done
+          echo "::error::wheel and source distribution for ${PYPI_NAME} ${VERSION} are not on PyPI after 15 minutes"; exit 1
