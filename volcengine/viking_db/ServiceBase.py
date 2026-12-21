@@ -15,10 +15,11 @@ from volcengine.auth.SignerV4 import SignerV4
 
 class VikingDBServiceBase(Service):
     def __init__(self, host="api-vikingdb.volces.com", region="cn-north-1", ak="", sk="", scheme='http',
-                 connection_timeout=30, socket_timeout=30, proxy=None, retry_option=None):
+                 connection_timeout=30, socket_timeout=30, proxy=None, retry_option=None, session_token=''):
         """
         :param retry_option: retry option.
         :type retry_option: RetryOption
+        :param session_token: Optional session token for temporary credentials.
         """
         self.service_info = VikingDBServiceBase.get_service_info(host, region, scheme, connection_timeout, socket_timeout, ak, sk)
         self.api_info = VikingDBServiceBase.get_api_info()
@@ -27,6 +28,7 @@ class VikingDBServiceBase(Service):
             self.set_ak(ak)
         if sk:
             self.set_sk(sk)
+        self.set_session_token(session_token)
 
         if proxy is not None:
             if "http:" in proxy:

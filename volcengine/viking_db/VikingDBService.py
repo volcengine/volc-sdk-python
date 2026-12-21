@@ -22,13 +22,14 @@ class VikingDBService(VikingDBServiceBase):
         return VikingDBService._instance
 
     def __init__(self, host="api-vikingdb.volces.com", region="cn-north-1", ak="", sk="", scheme='http',
-                 connection_timeout=30, socket_timeout=30, proxy=None, retry_option=None):
+                 connection_timeout=30, socket_timeout=30, proxy=None, retry_option=None, session_token=''):
         """
         :param retry_option: retry option.
         :type retry_option: RetryOption
+        :param session_token: Optional session token for temporary credentials.
         """
         super(VikingDBService, self).__init__(
-            host, region, ak, sk, scheme, connection_timeout, socket_timeout, proxy, retry_option)
+            host, region, ak, sk, scheme, connection_timeout, socket_timeout, proxy, retry_option, session_token)
 
     def create_collection(self, collection_name, fields, description="", vectorize=None, project="default"):
         """

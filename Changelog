@@ -1,5 +1,8 @@
 ### Change log
 
+2026-12-21 Bumped to version v1.0.232
+- Updated apis for viking_db
+
 2026-12-01 Bumped to version v1.0.231
 - Maintenance release: SDK build and release improvements.
 
