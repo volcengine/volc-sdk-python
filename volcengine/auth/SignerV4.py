@@ -61,10 +61,12 @@ class SignerV4(object):
         query['X-Credential'] = credentials.ak + '/' + md.credential_scope
         query['X-Algorithm'] = md.algorithm
         query['X-SignedHeaders'] = md.signed_headers
-        query['X-SignedQueries'] = ''
-        query['X-SignedQueries'] = ';'.join(sorted(query.keys()))
         if credentials.session_token != '':
             query['X-Security-Token'] = credentials.session_token
+        # Compute the signed query list after every signed parameter,
+        # including the session token, has been added.
+        query['X-SignedQueries'] = ''
+        query['X-SignedQueries'] = ';'.join(sorted(query.keys()))
 
         hashed_canon_req = SignerV4.hashed_simple_canonical_request_v4(request, md)
         signing_str = '\n'.join([md.algorithm, format_date, md.credential_scope, hashed_canon_req])
@@ -103,10 +105,12 @@ class SignerV4(object):
             query['X-Credential'] = credentials.ak + '/' + md.credential_scope
             query['X-Algorithm'] = md.algorithm
             query['X-SignedHeaders'] = md.signed_headers
-            query['X-SignedQueries'] = ''
-            query['X-SignedQueries'] = ';'.join(sorted(query.keys()))
             if credentials.session_token != '':
                 query['X-Security-Token'] = credentials.session_token
+            # Compute the signed query list after every signed parameter,
+            # including the session token, has been added.
+            query['X-SignedQueries'] = ''
+            query['X-SignedQueries'] = ';'.join(sorted(query.keys()))
             hashed_canon_req = SignerV4.hashed_simple_canonical_request_v4(request, md)
         else:
             if credentials.session_token != '':
