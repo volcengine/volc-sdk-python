@@ -19,7 +19,8 @@ class SignerV4(object):
     def sign(request, credentials):
         if request.path == '':
             request.path = '/'
-        if request.method != 'GET' and not ('Content-Type' in request.headers):
+        if request.method != 'GET' and not any(
+                key.lower() == 'content-type' for key in request.headers):
             request.headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=utf-8'
 
         format_date = SignerV4.get_current_format_date()
@@ -160,16 +161,19 @@ class SignerV4(object):
 
         signed_headers = dict()
         for key in request.headers:
-            if key in ['Content-Type', 'Content-Md5', 'Host'] or key.startswith('X-'):
-                signed_headers[key.lower()] = request.headers[key]
+            # Header names are case-insensitive, a host or content-type
+            # header written in lower case must still be signed.
+            lower_key = key.lower()
+            if lower_key in ['content-type', 'content-md5', 'host'] or lower_key.startswith('x-'):
+                signed_headers[lower_key] = request.headers[key]
 
         if 'host' in signed_headers:
             v = signed_headers['host']
-            if v.find(':') != -1:
-                split = v.split(':')
-                port = split[1]
-                if str(port) == '80' or str(port) == '443':
-                    signed_headers['host'] = split[0]
+            # Split off the port from the right so bracketed IPv6 hosts
+            # such as [::1]:443 keep their address intact.
+            host, sep, port = v.rpartition(':')
+            if sep and host and str(port) in ('80', '443'):
+                signed_headers['host'] = host
 
         signed_str = ''
         for key in sorted(signed_headers.keys()):
