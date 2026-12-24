@@ -4,6 +4,7 @@ from __future__ import division
 from __future__ import print_function
 
 import hashlib
+import threading
 import time
 
 from volcengine.ApiInfo import ApiInfo
@@ -12,7 +13,9 @@ from volcengine.ServiceInfo import ServiceInfo
 from volcengine.auth.SignerV4 import SignerV4
 from volcengine.base.Service import Service
 from volcengine.tls.tls_requests import *
+from volcengine.tls.tls_requests import _set_log_group_metadata
 from volcengine.tls.tls_responses import *
+from volcengine.tls.tls_responses import _OriginalLogDecodeError
 from volcengine.tls.tls_requests import DescribeETLTaskRequest, ModifyAlarmContentTemplateRequest
 from volcengine.tls.tls_responses import DescribeETLTaskResponse, ModifyAlarmContentTemplateResponse
 from volcengine.tls.tls_responses import ModifyTraceInstanceResponse
@@ -20,7 +23,7 @@ from volcengine.tls.tls_exception import TLSException
 from volcengine.tls.retry_policy import RetryPolicy
 from volcengine.tls.const import DELETE_TRACE_INSTANCE, DESCRIBE_TRACE_INSTANCE, DESCRIBE_TRACE, SEARCH_TRACES, \
     CREATE_ALARM_CONTENT_TEMPLATE, CREATE_ALARM_WEBHOOK_INTEGRATION, DELETE_ALARM_WEBHOOK_INTEGRATION, \
-    X_TLS_ANONYMOUS_IDENTITY
+    X_TLS_ANONYMOUS_IDENTITY, X_TLS_IS_MULTI_TOPIC_SEARCH
 from volcengine.tls.util import get_logger
 
 API_INFO = {
@@ -59,7 +62,7 @@ API_INFO = {
     # APIs of logs.
     PUT_LOGS: ApiInfo(HTTP_POST, PUT_LOGS, {}, {}, {}),
     DESCRIBE_CURSOR: ApiInfo(HTTP_POST, DESCRIBE_CURSOR, {}, {}, {}),
-    DESCRIBE_CURSOR_TIME: ApiInfo(HTTP_GET, DESCRIBE_CURSOR_TIME, {}, {}, {}),
+    DESCRIBE_CURSOR_TIME: ApiInfo(HTTP_POST, DESCRIBE_CURSOR_TIME, {}, {}, {}),
     CONSUME_LOGS: ApiInfo(HTTP_GET, CONSUME_LOGS, {}, {}, {}),
     CONSUME_ORIGIN_LOGS: ApiInfo(HTTP_GET, CONSUME_ORIGIN_LOGS, {}, {}, {}),
     SEARCH_LOGS: ApiInfo(HTTP_POST, SEARCH_LOGS, {}, {}, {}),
@@ -78,6 +81,7 @@ API_INFO = {
     # APIs of shards.
     DESCRIBE_SHARDS: ApiInfo(HTTP_GET, DESCRIBE_SHARDS, {}, {}, {}),
     MANUAL_SHARD_SPLIT: ApiInfo(HTTP_POST, MANUAL_SHARD_SPLIT, {}, {}, {}),
+    MANUAL_MERGE_SHARD: ApiInfo(HTTP_POST, MANUAL_MERGE_SHARD, {}, {}, {}),
     # APIs of host groups.
     CREATE_HOST_GROUP: ApiInfo(HTTP_POST, CREATE_HOST_GROUP, {}, {}, {}),
     DELETE_HOST_GROUP: ApiInfo(HTTP_DELETE, DELETE_HOST_GROUP, {}, {}, {}),
@@ -212,6 +216,7 @@ class TLSService(Service):
         self.__timeout = timeout
         self.__api_version = api_version
         self.__api_key = api_key
+        self.__auth_lock = threading.Lock()
         self.__retry_policy = None
         # 用户自定义 header 容器，与 Go SDK CommonRequest.Headers 对齐。
         # 合并语义：user-first → SDK overrides（SDK 内部 header 后写覆盖用户）。
@@ -223,6 +228,11 @@ class TLSService(Service):
         self.__logger.info("Successfully initialize the TLS client.")
 
         super(TLSService, self).__init__(service_info=self.get_service_info(), api_info=API_INFO)
+
+    def init(self):
+        # When using an API key, only explicit AK/SK may authorize management calls.
+        if not self.__api_key:
+            super(TLSService, self).init()
 
     @classmethod
     def with_api_key(cls, endpoint: str, region: str, api_key: str, access_key_id: str = "",
@@ -265,7 +275,11 @@ class TLSService(Service):
         if body is None:
             body = {}
 
-        request = self.prepare_request(self.api_info[api], params, doseq=doseq)
+        # Keep the token header and signing credentials from the same configuration.
+        with self.__auth_lock:
+            request = self.prepare_request(self.api_info[api], params, doseq=doseq)
+            credentials = self.service_info.credentials
+            api_key = self.__api_key
 
         if request_headers is None:
             request_headers = {CONTENT_TYPE: APPLICATION_JSON}
@@ -282,13 +296,12 @@ class TLSService(Service):
             else:
                 request.headers[CONTENT_MD5] = hashlib.md5(request.body).hexdigest()
 
-        if self.__api_key and api in _API_KEY_SUPPORTED_APIS:
-            request.headers[X_TLS_ANONYMOUS_IDENTITY] = self.__api_key
+        if api_key and api in _API_KEY_SUPPORTED_APIS:
+            request.headers[X_TLS_ANONYMOUS_IDENTITY] = api_key
             request.headers.pop("Authorization", None)
             request.headers.pop(X_SECURITY_TOKEN, None)
         else:
-            credentials = self.service_info.credentials
-            if self.__api_key and not (credentials.ak and credentials.sk):
+            if api_key and not (credentials.ak and credentials.sk):
                 raise TLSException(error_code="MissingCredentials",
                                    error_message="AK/SK credentials are required for TLS APIs except PutLogs "
                                                  "when initialized with api_key.")
@@ -308,6 +321,10 @@ class TLSService(Service):
         # 用户自定义 header 先写入，SDK 内部 header（API 版本、Content-Type、SourceType 等）后写覆盖。
         if self.__custom_headers:
             merged = dict(self.__custom_headers)
+            if X_TLS_IS_MULTI_TOPIC_SEARCH in request_headers:
+                for name in self.__custom_headers:
+                    if name.lower() == X_TLS_IS_MULTI_TOPIC_SEARCH.lower():
+                        merged.pop(name)
             merged.update(request_headers)
             request_headers = merged
         request = self.__prepare_request(api, params, body, request_headers, doseq=doseq)
@@ -356,17 +373,20 @@ class TLSService(Service):
                     raise TLSException(response)
 
     def reset_access_key_token(self, access_key_id: str, access_key_secret: str, security_token: str = None):
-        self.__access_key_id = access_key_id
-        self.__access_key_secret = access_key_secret
-        self.__security_token = security_token
-        self.service_info = self.get_service_info()
+        with self.__auth_lock:
+            self.__access_key_id = access_key_id
+            self.__access_key_secret = access_key_secret
+            self.__security_token = security_token
+            self.service_info = self.get_service_info()
 
     def reset_api_key(self, api_key: str):
-        self.__api_key = api_key
+        with self.__auth_lock:
+            self.__api_key = api_key
 
     def set_timeout(self, timeout: int):
-        self.__timeout = timeout
-        self.service_info = self.get_service_info()
+        with self.__auth_lock:
+            self.__timeout = timeout
+            self.service_info = self.get_service_info()
 
     def set_retry_policy(self, policy):
         if policy is None:
@@ -462,7 +482,8 @@ class TLSService(Service):
     def describe_projects(self, describe_projects_request: DescribeProjectsRequest) -> DescribeProjectsResponse:
         if describe_projects_request.check_validation() is False:
             raise TLSException(error_code="InvalidArgument", error_message="Invalid request, please check it")
-        response = self.__request(api=DESCRIBE_PROJECTS, params=describe_projects_request.get_api_input())
+        params = describe_projects_request.get_api_input()
+        response = self.__request(api=DESCRIBE_PROJECTS, params=params, doseq="TopicTypes" in params)
 
         return DescribeProjectsResponse(response)
 
@@ -497,7 +518,9 @@ class TLSService(Service):
     def describe_topics(self, describe_topics_request: DescribeTopicsRequest) -> DescribeTopicsResponse:
         if describe_topics_request.check_validation() is False:
             raise TLSException(error_code="InvalidArgument", error_message="Invalid request, please check it")
-        response = self.__request(api=DESCRIBE_TOPICS, params=describe_topics_request.get_api_input())
+        params = describe_topics_request.get_api_input()
+        headers = {X_TLS_IS_MULTI_TOPIC_SEARCH: "true"} if params.get(REGION) or params.get(CURSOR) else None
+        response = self.__request(api=DESCRIBE_TOPICS, params=params, request_headers=headers)
 
         return DescribeTopicsResponse(response)
 
@@ -639,16 +662,7 @@ class TLSService(Service):
     def put_logs_v2(self, request: PutLogsV2Request) -> PutLogsResponse:
         log_group_list = LogGroupList()
         log_group = log_group_list.log_groups.add()  # pylint: disable=no-member
-        if request.logs.source is not None:
-            log_group.source = request.logs.source
-        if request.logs.filename is not None:
-            log_group.filename = request.logs.filename
-        # 添加日志组标签
-        if request.logs.log_tags:
-            for key, value in request.logs.log_tags.items():
-                log_tag = log_group.log_tags.add()
-                log_tag.key = str(key)
-                log_tag.value = str(value)
+        _set_log_group_metadata(log_group, request.logs.source, request.logs.filename, request.logs.log_tags)
         for v in request.logs.logs:
             new_log = log_group.logs.add()
             new_log.time = v.time
@@ -691,13 +705,21 @@ class TLSService(Service):
         response = self.__request(api=api, params=api_input[PARAMS], body=api_input[BODY],
                                   request_headers=api_input[REQUEST_HEADERS])
 
-        return ConsumeLogsResponse(response, compression=consume_logs_request.compression,
-                                   original=consume_logs_request.original)
+        try:
+            return ConsumeLogsResponse(response, compression=consume_logs_request.compression,
+                                       original=consume_logs_request.original)
+        except _OriginalLogDecodeError:
+            # Let the server apply SkipInvalidIo at the original starting cursor.
+            response = self.__request(api=CONSUME_LOGS, params=api_input[PARAMS], body=api_input[BODY],
+                                      request_headers=api_input[REQUEST_HEADERS])
+            return ConsumeLogsResponse(response, compression=consume_logs_request.compression)
 
     def search_logs(self, search_logs_request: SearchLogsRequest) -> SearchLogsResponse:
         if search_logs_request.check_validation() is False:
             raise TLSException(error_code="InvalidArgument", error_message="Invalid request, please check it")
         headers = {HEADER_API_VERSION: API_VERSION_V_0_2_0}
+        if search_logs_request.region_topics:
+            headers[X_TLS_IS_MULTI_TOPIC_SEARCH] = "true"
         # 与 Go SDK 对齐，highlight=true 时注入 SourceType=front 头
         if search_logs_request.highlight is True:
             headers["SourceType"] = "front"
@@ -716,6 +738,8 @@ class TLSService(Service):
         if search_logs_request.check_validation() is False:
             raise TLSException(error_code="InvalidArgument", error_message="Invalid request, please check it")
         headers = {HEADER_API_VERSION: API_VERSION_V_0_3_0}
+        if search_logs_request.region_topics:
+            headers[X_TLS_IS_MULTI_TOPIC_SEARCH] = "true"
         # 与 Go SDK 对齐，highlight=true 时注入 SourceType=front 头
         if search_logs_request.highlight is True:
             headers["SourceType"] = "front"
@@ -753,7 +777,10 @@ class TLSService(Service):
     def describe_histogram_v1(self, describe_histogram_v1_request: DescribeHistogramV1Request) -> DescribeHistogramV1Response:
         if describe_histogram_v1_request.check_validation() is False:
             raise TLSException(error_code="InvalidArgument", error_message="Invalid request, please check it")
-        response = self.__request(api=DESCRIBE_HISTOGRAM_V1, body=describe_histogram_v1_request.get_api_input())
+        request_headers = {X_TLS_IS_MULTI_TOPIC_SEARCH: "true"} if describe_histogram_v1_request.region_topics else None
+        response = self.__request(
+            api=DESCRIBE_HISTOGRAM_V1, body=describe_histogram_v1_request.get_api_input(),
+            request_headers=request_headers)
 
         return DescribeHistogramV1Response(response)
 
@@ -784,7 +811,10 @@ class TLSService(Service):
     def create_log_back_flow_task(self, create_log_back_flow_task_request: CreateLogBackFlowTaskRequest) \
             -> CreateLogBackFlowTaskResponse:
         if create_log_back_flow_task_request.check_validation() is False:
-            raise TLSException(error_code="InvalidArgument", error_message="Invalid request, please check it")
+            message = ("ScheduleSqlTaskInfo is not supported for creation. Use ETLTaskInfo."
+                       if create_log_back_flow_task_request.schedule_sql_task_info is not None
+                       else "Invalid request, please check it")
+            raise TLSException(error_code="InvalidArgument", error_message=message)
         response = self.__request(api=CREATE_LOG_BACK_FLOW_TASK,
                                   body=create_log_back_flow_task_request.get_api_input())
 
@@ -802,7 +832,10 @@ class TLSService(Service):
     def describe_log_back_flow_tasks(self, describe_log_back_flow_tasks_request: DescribeLogBackFlowTasksRequest) \
             -> DescribeLogBackFlowTasksResponse:
         if describe_log_back_flow_tasks_request.check_validation() is False:
-            raise TLSException(error_code="InvalidArgument", error_message="Invalid request, please check it")
+            message = ("ScheduleSQLTaskId is not supported as a filter. Use ETLTaskId."
+                       if describe_log_back_flow_tasks_request.schedule_sql_task_id is not None
+                       else "Invalid request, please check it")
+            raise TLSException(error_code="InvalidArgument", error_message=message)
         response = self.__request(api=DESCRIBE_LOG_BACK_FLOW_TASKS,
                                   params=describe_log_back_flow_tasks_request.get_api_input(), doseq=True)
 
@@ -811,7 +844,10 @@ class TLSService(Service):
     def modify_log_back_flow_task(self, modify_log_back_flow_task_request: ModifyLogBackFlowTaskRequest) \
             -> ModifyLogBackFlowTaskResponse:
         if modify_log_back_flow_task_request.check_validation() is False:
-            raise TLSException(error_code="InvalidArgument", error_message="Invalid request, please check it")
+            message = ("ScheduleSqlTaskInfo is not supported for modification. Use ETLTaskInfo."
+                       if modify_log_back_flow_task_request.schedule_sql_task_info is not None
+                       else "Invalid request, please check it")
+            raise TLSException(error_code="InvalidArgument", error_message=message)
         response = self.__request(api=MODIFY_LOG_BACK_FLOW_TASK,
                                   body=modify_log_back_flow_task_request.get_api_input())
 
@@ -830,6 +866,12 @@ class TLSService(Service):
         response = self.__request(api=MANUAL_SHARD_SPLIT, body=manual_shard_split_request.get_api_input())
 
         return ManualShardSplitResponse(response)
+
+    def manual_merge_shard(self, request: ManualMergeShardRequest) -> ManualMergeShardResponse:
+        if not request.check_validation():
+            raise TLSException(error_code="InvalidArgument", error_message="Invalid request, please check it")
+        response = self.__request(api=MANUAL_MERGE_SHARD, body=request.get_api_input())
+        return ManualMergeShardResponse(response)
 
     def create_host_group(self, create_host_group_request: CreateHostGroupRequest) -> CreateHostGroupResponse:
         if create_host_group_request.check_validation() is False:

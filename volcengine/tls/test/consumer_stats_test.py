@@ -124,11 +124,15 @@ class ConsumerConfigTest(unittest.TestCase):
 
     def test_metrics_level_normalized_and_frozen_at_construction(self):
         params = inspect.signature(ConsumerConfig.__init__).parameters
-        self.assertEqual(list(params)[-2:], ["compression", "metrics_level"])
-        c = ConsumerConfig(
-            "p", "g", ["t"], "n",
-            metrics_level="CORE")
+        self.assertEqual(list(params)[-3:], ["compression", "metrics_level", "processor_id"])
+        self.assertIsNone(params["processor_id"].default)
+        positional = ("p", "g", ["t"], "n", "end", 3, 11, 4, 8, True, 7, "none", "CORE")
+        c = ConsumerConfig(*positional)
+        for name, expected in zip(list(params)[1:-2], positional[:-1]):
+            self.assertEqual(getattr(c, name), expected)
         self.assertEqual(c.metrics_level, "core")
+        self.assertIsNone(c.processor_id)
+        self.assertEqual(ConsumerConfig(*positional, processor_id="processor").processor_id, "processor")
         with self.assertRaises(AttributeError):
             c.metrics_level = "off"
 

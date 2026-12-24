@@ -1,5 +1,9 @@
+import os
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from volcengine.tls.TLSService import TLSService
 from volcengine.tls.const import CONTENT_TYPE, APPLICATION_JSON, DESCRIBE_PROJECT, X_TLS_REQUEST_ID, X_SECURITY_TOKEN
@@ -165,6 +169,43 @@ class ApiKeyAnonymousAuthUnitTest(unittest.TestCase):
 
         sign.assert_called_once()
         self.assertNotIn(ANONYMOUS_HEADER, request.headers)
+
+    def test_api_key_clients_ignore_host_credentials_but_keep_explicit_credentials(self):
+        ambient_ak, ambient_sk, explicit_ak, explicit_sk, api_key, token = (uuid4().hex for _ in range(6))
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            credentials_dir = Path(tmp_dir) / ".volc"
+            credentials_dir.mkdir()
+            (credentials_dir / "credentials").write_text(
+                "[default]\naccess_key_id={}\nsecret_access_key={}\n".format(ambient_ak, ambient_sk),
+                encoding="utf-8",
+            )
+            for credentials in ({"HOME": tmp_dir}, {"VOLC_ACCESSKEY": ambient_ak, "VOLC_SECRETKEY": ambient_sk}):
+                with self.subTest(source=tuple(credentials)), patch.dict(os.environ, credentials, clear=True):
+                    anonymous = TLSService.with_api_key("example.invalid", "cn-test", api_key)
+                    anonymous.session = _CaptureSession()
+                    with self.assertRaises(TLSException) as error:
+                        anonymous.delete_project(DeleteProjectRequest("project"))
+                    self.assertEqual(error.exception.error_code, "MissingCredentials")
+                    self.assertEqual(anonymous.session.requests, [])
+
+                    explicit = TLSService.with_api_key("example.invalid", "cn-test", api_key,
+                                                       explicit_ak, explicit_sk, token)
+                    explicit.session = _CaptureSession()
+                    explicit.put_logs(_make_put_logs_request())
+                    explicit.delete_project(DeleteProjectRequest("project"))
+                    anonymous_headers, signed_headers = [entry["headers"] for entry in explicit.session.requests]
+                    self.assertEqual(anonymous_headers[ANONYMOUS_HEADER], api_key)
+                    self.assertNotIn("Authorization", anonymous_headers)
+                    self.assertNotIn(X_SECURITY_TOKEN, anonymous_headers)
+                    self.assertIn("Credential=" + explicit_ak + "/", signed_headers["Authorization"])
+                    self.assertEqual(signed_headers[X_SECURITY_TOKEN], token)
+                    self.assertNotIn(ANONYMOUS_HEADER, signed_headers)
+
+                    ordinary = TLSService("example.invalid", explicit_ak, explicit_sk, "cn-test")
+                    ordinary.session = _CaptureSession()
+                    ordinary.delete_project(DeleteProjectRequest("project"))
+                    self.assertIn("Credential=" + ambient_ak + "/",
+                                  ordinary.session.requests[0]["headers"]["Authorization"])
 
     def test_producer_config_accepts_api_key_and_masks_it(self):
         config = self._producer_config_with_api_key()

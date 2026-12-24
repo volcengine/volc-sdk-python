@@ -5,7 +5,7 @@ import time
 from enum import Enum
 from typing import Optional, List
 
-from volcengine.tls.log_pb2 import LogGroupList, LogGroup
+from volcengine.tls.log_pb2 import LogGroupList, LogGroup, Log
 from volcengine.tls.tls_exception import TLSException
 from volcengine.tls.util import get_logger
 
@@ -29,6 +29,11 @@ class ClientConfig:
                 f"token={'***' if self.token else None}, "
                 f"api_key={'***' if self.api_key else None})")
 
+    def reset_access_key_token(self, access_key: str, secret_key: str, security_token: Optional[str] = None) -> None:
+        self.access_key_id = access_key
+        self.access_key_secret = secret_key
+        self.token = security_token
+
     def reset_api_key(self, api_key: str) -> None:
         self.api_key = api_key
 
@@ -46,6 +51,21 @@ def _valid_number(field: int, min_val: int, max_val: int, default_val: int) -> i
         return field_val
     except (ValueError, TypeError):
         return default_val
+
+
+def length_delimited_size(size: int) -> int:
+    # The LogGroup.logs and LogGroupList.log_groups tags each use one byte.
+    length_size = max(1, (size.bit_length() + 6) // 7)
+    return 1 + length_size + size
+
+
+def fill_log_time(log: Log, enable_nanosecond: bool, sampled_ns: Optional[int] = None) -> None:
+    if log.time <= 0:
+        if sampled_ns is None:
+            sampled_ns = time.time_ns()
+        log.time = sampled_ns // 1_000_000
+        if enable_nanosecond and not log.HasField("TimeNs"):
+            log.TimeNs = sampled_ns % 1_000_000
 
 
 class CallBack:
@@ -640,7 +660,7 @@ class BatchLog:
 
     def try_add(self, log_group: LogGroup, batch_size: int, call_back: Optional[CallBack],
                 log_count: Optional[int] = None, earliest_log_time: Optional[int] = None,
-                latest_log_time: Optional[int] = None) -> bool:
+                latest_log_time: Optional[int] = None, *, payload_reserved: bool = False) -> bool:
         """尝试添加日志组到批次中"""
         current_batch_count = self.current_batch_count
         current_batch_size = self.current_batch_size
@@ -666,7 +686,7 @@ class BatchLog:
 
         limiter = getattr(self.producer_config, "memory_limiter", None)
         acquired = False
-        if limiter is not None:
+        if limiter is not None and not payload_reserved:
             acquired = limiter.acquire_payload(
                 batch_size, self.producer_config.max_block_ms,
                 generation=self.stats_generation, phase=self.memory_phase)
@@ -741,8 +761,16 @@ class BatchLog:
 
     def _fire_callbacks(self, result: Result) -> None:
         """实际触发回调的私有方法"""
+        first_error = None
         for call_back in self.call_back_list:
-            call_back.on_complete(result)
+            try:
+                call_back.on_complete(result)
+            except Exception as error:
+                self.LOG.exception("producer callback failed for batch %s", self.batch_key)
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
 
     def __lt__(self, other: 'BatchLog') -> bool:
         return self.next_retry_ms < other.next_retry_ms

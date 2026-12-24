@@ -95,8 +95,8 @@ class TestModifyAlarmWebhookIntegration(unittest.TestCase):
         self.assertEqual(api_input["WebhookSecret"], "example-secret")
         self.assertIn("WebhookHeaders", api_input)
         self.assertEqual(len(api_input["WebhookHeaders"]), 1)
-        self.assertEqual(api_input["WebhookHeaders"][0]["Key"], "Content-Type")
-        self.assertEqual(api_input["WebhookHeaders"][0]["Value"], "application/json")
+        self.assertEqual(api_input["WebhookHeaders"][0]["key"], "Content-Type")
+        self.assertEqual(api_input["WebhookHeaders"][0]["value"], "application/json")
 
     def test_response_parsing(self):
         """测试 ModifyAlarmWebhookIntegrationResponse 对 RequestId 的解析。"""

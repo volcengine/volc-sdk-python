@@ -95,8 +95,8 @@ class ContractSurfaceTest(unittest.TestCase):
     def test_contract_gap_requests_serialize_expected_keys(self):
         cursor_time = DescribeCursorTimeRequest(topic_id="topic-id", shard_id=0, cursor="cursor")
         api_input = cursor_time.get_api_input()
-        self.assertEqual({"TopicId": "topic-id", "ShardId": 0, "Cursor": "cursor"}, api_input[PARAMS])
-        self.assertEqual({}, api_input[BODY])
+        self.assertEqual({"TopicId": "topic-id", "ShardId": 0}, api_input[PARAMS])
+        self.assertEqual({"Cursor": "cursor"}, api_input[BODY])
 
         create = CreateLogBackFlowTaskRequest(
             task_name="task",
@@ -272,7 +272,10 @@ class ContractSurfaceTest(unittest.TestCase):
     def test_go_baseline_response_fields_are_available(self):
         consume_raw = Response()
         consume_raw.status_code = 200
-        consume_raw._content = log_pb2.LogGroupList().SerializeToString()
+        groups = log_pb2.LogGroupList()
+        for timestamp in range(1, 4):
+            groups.log_groups.add().logs.add(time=timestamp)
+        consume_raw._content = groups.SerializeToString()
         consume_raw.headers["Content-Type"] = "application/x-protobuf"
         consume_raw.headers["X-Tls-Requestid"] = "request-id"
         consume_raw.headers["X-Tls-Cursor"] = "cursor"

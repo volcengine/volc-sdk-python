@@ -118,6 +118,17 @@ class VmsService(Service):
             "OpenUpdateResource": ApiInfo("POST", "/", {"Action": "OpenUpdateResource", "Version": SERVICE_VERSION}, {}, {}),
             "QueryUsableResource": ApiInfo("POST", "/", {"Action": "QueryUsableResource", "Version": SERVICE_VERSION}, {}, {}),
             "QueryOpenGetResource": ApiInfo("POST", "/", {"Action": "QueryOpenGetResource", "Version": SERVICE_VERSION}, {}, {}),
+            "Click2CallCompanyAuth": ApiInfo("POST", "/", {"Action": "Click2CallCompanyAuth", "Version": SERVICE_VERSION}, {}, {}),
+            "Click2CallNumberAuth": ApiInfo("POST", "/", {"Action": "Click2CallNumberAuth", "Version": SERVICE_VERSION}, {}, {}),
+            "QueryAuth": ApiInfo("POST", "/", {"Action": "QueryAuth", "Version": SERVICE_VERSION}, {}, {}),
+            "NumberListScroll": ApiInfo("GET", "/", {"Action": "NumberListScroll", "Version": SERVICE_VERSION}, {}, {}),
+            "QueryRiskDenyInfo": ApiInfo("POST", "/", {"Action": "QueryRiskDenyInfo", "Version": SERVICE_VERSION}, {}, {}),
+            "QueryTaskList": ApiInfo("POST", "/", {"Action": "QueryTaskList", "Version": SERVICE_VERSION}, {}, {}),
+            "UploadVoiceFile": ApiInfo("POST", "/", {"Action": "UploadVoiceFile", "Version": SERVICE_VERSION}, {}, {}),
+            "UploadQualificationFile": ApiInfo("POST", "/", {"Action": "UploadQualificationFile", "Version": SERVICE_VERSION}, {}, {}),
+            "AddQualification": ApiInfo("POST", "/", {"Action": "AddQualification", "Version": SERVICE_VERSION}, {}, {}),
+            "UpdateQualification": ApiInfo("POST", "/", {"Action": "UpdateQualification", "Version": SERVICE_VERSION}, {}, {}),
+            "QueryQualification": ApiInfo("POST", "/", {"Action": "QueryQualification", "Version": SERVICE_VERSION}, {}, {}),
         }
         return api_info
 
@@ -612,3 +623,68 @@ class VmsService(Service):
         except Exception as e:
             raise Exception(str(e))
 
+    def click2_call_company_auth(self, body):
+        return self.do_json_handler("Click2CallCompanyAuth", _without_none(body))
+
+    def click2_call_number_auth(self, body):
+        return self.do_json_handler("Click2CallNumberAuth", _without_none(body))
+
+    @retry(tries=2, delay=0)
+    def query_auth(self, form):
+        return self.common_handler("QueryAuth", _without_none(form))
+
+    def number_list_scroll(self, params):
+        query = {k: v for k, v in params.items() if v is not None and k not in ("Action", "Version")}
+        return self.do_query_handler("NumberListScroll", query)
+
+    def query_risk_deny_info(self, body):
+        return self.do_json_handler("QueryRiskDenyInfo", _without_none(body))
+
+    def query_task_list(self, body):
+        return self._query_page("QueryTaskList", body, 10)
+
+    def upload_voice_file(self, body):
+        return self._upload_file("UploadVoiceFile", "voiceFile", body, {"ReqSourceType": "3"})
+
+    def upload_qualification_file(self, body):
+        if not body.get("FileType"):
+            raise ValueError("FileType is required")
+        return self._upload_file("UploadQualificationFile", "file", body, {"fileType": body["FileType"]})
+
+    def _upload_file(self, action, field, body, form):
+        name = body.get("FileName")
+        content = body.get("File")
+        if not isinstance(name, str) or not name.strip() or "\r" in name or "\n" in name:
+            raise ValueError("A valid FileName is required")
+        if not isinstance(content, (bytes, bytearray)):
+            raise ValueError("File must contain binary data")
+        files = {field: (name, content, "application/octet-stream")}
+        return json.loads(self.request(action, {}, form, files=files))
+
+    def add_qualification(self, body):
+        return self._save_qualification("AddQualification", body)
+
+    def update_qualification(self, body):
+        return self._save_qualification("UpdateQualification", body)
+
+    def _save_qualification(self, action, body):
+        main = body.get("QualificationMainInfoFormDO")
+        if main is not None and "ReqSourceType" not in main:
+            body = dict(body, QualificationMainInfoFormDO=dict(main, ReqSourceType=3))
+        return self.do_json_handler(action, _without_none(body))
+
+    def query_qualification(self, body):
+        return self._query_page("QueryQualification", body, 20)
+
+    def _query_page(self, action, body, default_limit):
+        params = {"Limit": default_limit, "Offset": 0, **body}
+        return self.do_json_handler(action, _without_none(params))
+
+
+def _without_none(value):
+    if isinstance(value, dict):
+        return {k: _without_none(v) for k, v in value.items() if v is not None}
+    if isinstance(value, (list, tuple)):
+        # Java 会保留数组中的 null，只省略对象中值为 null 的字段。
+        return [_without_none(item) for item in value]
+    return value

@@ -83,9 +83,10 @@ class ConsumerConfig:
 
 
 class CheckpointInfo:
-    def __init__(self, checkpoint: str, shard_info: ConsumeShard):
+    def __init__(self, checkpoint: str, shard_info: ConsumeShard, *, from_worker: bool = False):
         self.checkpoint = checkpoint
         self.shard_info = shard_info
+        self.from_worker = from_worker
 
 
 class ConsumerStatus(Enum):

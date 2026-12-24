@@ -2,27 +2,41 @@
 from __future__ import absolute_import
 from __future__ import division
 from __future__ import print_function
-import math
 
-try:
-    import lz4.block as lz4
-except ImportError:
-    try:
-        import lz4
-    except ImportError:
-        lz4 = None
+import json
+import math
+import sys
+import time
 
 try:
     import zlib
 except ImportError:
     zlib = None
 
-import json
-
-from volcengine.tls.log_pb2 import LogGroupList
+from volcengine.tls.log_pb2 import LogGroup as _LogGroup, LogGroupList
 from volcengine.tls.data import *
 from volcengine.tls.tls_exception import TLSException
-import time
+
+
+def _load_lz4():
+    try:
+        import lz4.block as codec
+    except ImportError:
+        try:
+            import lz4 as codec
+        except ImportError:
+            return None
+        # lz4a 0.7.0 uses the legacy C argument parser without PY_SSIZE_T_CLEAN.
+        if sys.version_info >= (3, 10) and getattr(codec, "__version__", None) == "0.7.0":
+            return None
+        if not callable(getattr(codec, "compress", None)) or not callable(getattr(codec, "decompress", None)):
+            return None
+    return codec
+
+
+lz4 = _load_lz4()
+_LZ4_UNAVAILABLE_MESSAGE = ("LZ4 compression package is unavailable. Install it with pip install lz4. "
+                            "On Python 3.9 or earlier, lz4a==0.7.0 can also be used.")
 
 
 class TLSRequest:
@@ -138,7 +152,7 @@ class DescribeProjectRequest(TLSRequest):
 class DescribeProjectsRequest(TLSRequest):
     def __init__(self, page_number: int = 1, page_size: int = 20,
                  project_name: str = None, project_id: str = None, is_full_name: bool = False,
-                 iam_project_name: str = None, tags: List[TagInfo] = None):
+                 iam_project_name: str = None, tags: List[TagInfo] = None, topic_types: List[int] = None):
         """
 
         :param page_number: 分页查询时的页码（默认为1）
@@ -155,6 +169,7 @@ class DescribeProjectsRequest(TLSRequest):
         :type iam_project_name: str
         :param tags: 日志项目标签信息
         :type tags: List[TagInfo]
+        :param topic_types: 日志主题类型，0 为日志，1 为 OLAP，2 为指标
         """
         self.page_number = page_number
         self.page_size = page_size
@@ -163,6 +178,7 @@ class DescribeProjectsRequest(TLSRequest):
         self.is_full_name = is_full_name
         self.iam_project_name = iam_project_name
         self.tags = tags
+        self.topic_types = topic_types
 
     def check_validation(self):
         """
@@ -173,6 +189,9 @@ class DescribeProjectsRequest(TLSRequest):
 
     def get_api_input(self):
         body = super(DescribeProjectsRequest, self).get_api_input()
+
+        if self.topic_types is not None:
+            body["TopicTypes"] = [str(topic_type) for topic_type in self.topic_types]
 
         if self.tags is not None:
             body[TAGS] = []
@@ -264,6 +283,8 @@ class CreateTopicRequest(TLSRequest):
         if self.log_public_ip is not None:
             del body["LogPublicIp"]
             body[LOG_PUBLIC_IP] = self.log_public_ip
+        if isinstance(self.encrypt_conf, EncryptConf):
+            body[ENCRYPT_CONF] = self.encrypt_conf.json()
 
         return body
 
@@ -354,6 +375,8 @@ class ModifyTopicRequest(TLSRequest):
         if self.log_public_ip is not None:
             del body["LogPublicIp"]
             body[LOG_PUBLIC_IP] = self.log_public_ip
+        if isinstance(self.encrypt_conf, EncryptConf):
+            body[ENCRYPT_CONF] = self.encrypt_conf.json()
 
         return body
 
@@ -966,10 +989,7 @@ class PutLogsRequest(TLSRequest):
             request_headers[X_TLS_COMPRESSTYPE] = compression
             if compression == LZ4:
                 if lz4 is None:
-                    raise TLSException(error_code="UnsupportedLZ4",
-                                       error_message="LZ4 compression package not installed; LZ4 库未安装, "
-                                                     "您可以尝试通过 pip install lz4a==0.7.0, 此包需要python版本 <= 3.10, "
-                                                     "或者 通过 pip install lz4 进行安装,此包需要python版本 >= 3.8")
+                    raise TLSException(error_code="UnsupportedLZ4", error_message=_LZ4_UNAVAILABLE_MESSAGE)
                 body[DATA] = lz4.compress(body[DATA])[4:]
             elif compression == ZLIB:
                 if zlib is None:
@@ -993,6 +1013,19 @@ class PutLogsV2LogContent:
         self.time = time
         self.log_dict = log_dict
         self.time_ns = time_ns
+
+
+def _set_log_group_metadata(log_group: _LogGroup, source: str = None, filename: str = None,
+                            log_tags: dict = None) -> None:
+    if source is not None:
+        log_group.source = source
+    if filename is not None:
+        log_group.filename = filename
+    if log_tags:
+        for key, value in log_tags.items():
+            tag = log_group.log_tags.add()
+            tag.key = str(key)
+            tag.value = str(value)
 
 
 class PutLogsV2Logs:
@@ -1069,7 +1102,10 @@ class DescribeCursorRequest(TLSRequest):
 
     def get_api_input(self):
         params = {TOPIC_ID: self.topic_id, SHARD_ID: self.shard_id}
-        body = {FROM: self.from_time}
+        from_time = self.from_time
+        if isinstance(from_time, int) and not isinstance(from_time, bool):
+            from_time = str(int(from_time))
+        body = {FROM: from_time}
 
         return {PARAMS: params, BODY: body}
 
@@ -1086,15 +1122,16 @@ class DescribeCursorTimeRequest(TLSRequest):
         return True
 
     def get_api_input(self):
-        params = {TOPIC_ID: self.topic_id, SHARD_ID: self.shard_id, CURSOR: self.cursor}
-        return {PARAMS: params, BODY: {}}
+        params = {TOPIC_ID: self.topic_id, SHARD_ID: self.shard_id}
+        return {PARAMS: params, BODY: {CURSOR: self.cursor}}
 
 
 class ConsumeLogsRequest(TLSRequest):
     def __init__(self, topic_id: str, shard_id: int, cursor: str, end_cursor: str = None,
                  log_group_count: int = None, compression: str = None,
                  consumer_group_name: str = None, consumer_name: str = None,
-                 offset: int = None, original: bool = False, processor_id: str = None):
+                 offset: int = None, original: bool = False, processor_id: str = None,
+                 log_count: int = None, size: int = None):
         """
         :param topic_id: 日志主题id
         :type topic_id:str
@@ -1112,9 +1149,11 @@ class ConsumeLogsRequest(TLSRequest):
         :type consumer_group_name: str
         :param consumer_name: 消费者名称
         :type consumer_name: str
-        :param offset: 消费起始的位点偏移量
+        :param offset: 兼容参数，仅支持 None 或 0
         :type offset: int
         :param processor_id: 可选的消费处理器 ID，用于普通消费
+        :param log_count: 单次返回的最大日志条数
+        :param size: 单次返回的最大日志数据大小（字节）
         """
         self.topic_id = topic_id
         self.shard_id = shard_id
@@ -1127,6 +1166,8 @@ class ConsumeLogsRequest(TLSRequest):
         self.offset = offset
         self.original = original
         self.processor_id = processor_id
+        self.log_count = log_count
+        self.size = size
 
     def set_original(self, original: bool):
         self.original = original
@@ -1150,6 +1191,9 @@ class ConsumeLogsRequest(TLSRequest):
         return True
 
     def get_api_input(self):
+        if self.offset not in (None, 0):
+            raise TLSException(error_code="InvalidArgument",
+                               error_message="Offset is not supported for cursor consumption")
         params = {TOPIC_ID: self.topic_id, SHARD_ID: self.shard_id}
         body = {CURSOR: self.cursor}
         request_headers = {}
@@ -1158,11 +1202,15 @@ class ConsumeLogsRequest(TLSRequest):
             body[END_CURSOR] = self.end_cursor
         if self.log_group_count is not None:
             body[LOG_GROUP_COUNT] = self.log_group_count
+        if self.log_count is not None:
+            body["LogCount"] = self.log_count
+        if self.size is not None:
+            body["Size"] = self.size
         if self.compression is not None:
-            if self.compression == LZ4 and lz4 is None:
-                raise TLSException(error_code="UnsupportedLZ4",
-                                   error_message="Your platform does not support the LZ4 compression package.")
-            if self.compression == ZLIB and zlib is None:
+            compression = self.compression.lower()
+            if compression == LZ4 and lz4 is None:
+                raise TLSException(error_code="UnsupportedLZ4", error_message=_LZ4_UNAVAILABLE_MESSAGE)
+            if compression == ZLIB and zlib is None:
                 raise TLSException(error_code="UnsupportedZLIB",
                                    error_message="Your platform does not support the ZLIB compression package.")
             body[COMPRESSION] = self.compression
@@ -1170,8 +1218,6 @@ class ConsumeLogsRequest(TLSRequest):
             request_headers[CONSUMER_GROUP_NAME] = self.consumer_group_name
         if self.consumer_name is not None:
             request_headers[CONSUMER_NAME] = self.consumer_name
-        if self.offset is not None:
-            body[OFFSET] = self.offset
         if self.processor_id:
             body[PROCESSOR_ID_HUMP] = self.processor_id
 
@@ -1179,11 +1225,11 @@ class ConsumeLogsRequest(TLSRequest):
 
 
 class SearchLogsRequest(TLSRequest):
-    def __init__(self, topic_id: str, query: str, start_time: int, end_time: int, limit: int = None,
+    def __init__(self, topic_id: str = None, query: str = None, start_time: int = None, end_time: int = None, limit: int = None,
                  context: str = None, sort: str = DESC, highlight: bool = None, accurate_query: bool = None,
-                 must_complete: bool = None, offset: int = None):
+                 must_complete: bool = None, offset: int = None, region_topics: List[RegionTopic] = None):
         """
-        :param topic_id: 日志主题id
+        :param topic_id: 日志主题 ID，指定 region_topics 时可省略
         :type topic_id:str
         :param query:查询分析语句
         :type query:str
@@ -1205,6 +1251,7 @@ class SearchLogsRequest(TLSRequest):
         :type must_complete: bool
         :param offset: 偏移量，仅检索时生效
         :type offset: int
+        :param region_topics: 显式指定多主题检索的地域和主题。
         """
         self.topic_id = topic_id
         self.query = query
@@ -1217,6 +1264,7 @@ class SearchLogsRequest(TLSRequest):
         self.accurate_query = accurate_query
         self.must_complete = must_complete
         self.offset = offset
+        self.region_topics = region_topics
 
     def set_must_complete(self, must_complete: bool):
         self.must_complete = must_complete
@@ -1235,18 +1283,18 @@ class SearchLogsRequest(TLSRequest):
         :return: 参数是否合法
         :rtype: bool
         """
-        if self.topic_id is None or self.query is None or self.start_time is None or self.end_time is None:
-            return False
-        return True
+        return (bool(self.topic_id or self.region_topics) and self.query is not None and
+                self.start_time is not None and self.end_time is not None)
 
     def get_api_input(self):
         body = {
-            TOPIC_ID: self.topic_id,
             QUERY: self.query,
             START_TIME: self.start_time,
             END_TIME: self.end_time,
         }
 
+        if self.topic_id is not None:
+            body[TOPIC_ID] = self.topic_id
         if self.limit is not None:
             body[LIMIT] = self.limit
         if self.context is not None:
@@ -1262,12 +1310,14 @@ class SearchLogsRequest(TLSRequest):
             body[MUST_COMPLETE] = self.must_complete
         if self.offset is not None:
             body[OFFSET] = self.offset
+        if self.region_topics:
+            body[REGION_TOPICS] = [topic.json() for topic in self.region_topics]
 
         return body
 
 
 class DescribeLogContextRequest(TLSRequest):
-    def __init__(self, topic_id: str, context_flow: str, package_offset: int, source: str,
+    def __init__(self, topic_id: str, context_flow: str, package_offset: int, source: str = None,
                  prev_logs: int = 10, next_logs: int = 10):
         """
         :param topic_id: 日志主题id
@@ -1276,7 +1326,7 @@ class DescribeLogContextRequest(TLSRequest):
         :type context_flow:str
         :param package_offset:日志在 LogGroup 的序号
         :type package_offset:int
-        :param source:日志来源主机 IP
+        :param source:日志来源主机 IP，省略时由服务端处理
         :type source:str
         :param prev_logs:日志的上文日志条数
         :type prev_logs:int
@@ -1295,7 +1345,7 @@ class DescribeLogContextRequest(TLSRequest):
         :return: 参数是否合法
         :rtype: bool
         """
-        if self.topic_id is None or self.context_flow is None or self.package_offset is None or self.source is None:
+        if self.topic_id is None or self.context_flow is None or self.package_offset is None:
             return False
         return True
 
@@ -1331,16 +1381,16 @@ class WebTracksRequest(TLSRequest):
         if self.source is not None:
             body[SOURCE] = self.source
 
-        request_headers = {CONTENT_TYPE: APPLICATION_JSON, X_TLS_BODYRAWSIZE: str(len(json.dumps(body)))}
         body[DATA] = json.dumps(body)
+        raw = body[DATA].encode('utf-8')
+        request_headers = {CONTENT_TYPE: APPLICATION_JSON, X_TLS_BODYRAWSIZE: str(len(raw))}
 
         if self.compression is not None:
             request_headers[X_TLS_COMPRESSTYPE] = self.compression
             if self.compression == LZ4:
-                if lz4.block is None:
-                    body[DATA] = lz4.compress(body[DATA])[4:]
-                else:
-                    body[DATA] = lz4.block.compress(body[DATA])
+                if lz4 is None:
+                    raise TLSException(error_code="UnsupportedLZ4", error_message=_LZ4_UNAVAILABLE_MESSAGE)
+                body[DATA] = lz4.compress(raw)[4:]
 
         return {PARAMS: params, BODY: body, REQUEST_HEADERS: request_headers}
 
@@ -1384,9 +1434,10 @@ class DescribeHistogramRequest(TLSRequest):
         return True
 
 class DescribeHistogramV1Request(TLSRequest):
-    def __init__(self, topic_id: str, query: str, start_time: int, end_time: int, interval: int = None):
+    def __init__(self, topic_id: str = None, query: str = None, start_time: int = None, end_time: int = None, interval: int = None,
+                 region_topics: List[RegionTopic] = None):
         """
-        :param topic_id: 日志主题id
+        :param topic_id: 日志主题 ID，指定 region_topics 时可省略
         :type topic_id:str
         :param query:查询分析语句
         :type query:str
@@ -1396,21 +1447,30 @@ class DescribeHistogramV1Request(TLSRequest):
         :type end_time:int
         :param interval:直方图的子区间长度。单位为毫秒
         :type interval:int
+        :param region_topics: 显式指定聚合的地域和主题。
         """
         self.topic_id = topic_id
         self.query = query
         self.start_time = start_time
         self.end_time = end_time
         self.interval = interval
+        self.region_topics = region_topics
 
     def check_validation(self):
         """
         :return: 参数是否合法
         :rtype: bool
         """
-        if self.topic_id is None or self.query is None:
-            return False
-        return True
+        return (bool(self.topic_id or self.region_topics) and self.query is not None and
+                self.start_time is not None and self.end_time is not None)
+
+    def get_api_input(self):
+        body = super().get_api_input()
+        if self.region_topics:
+            body[REGION_TOPICS] = [topic.json() for topic in self.region_topics]
+        else:
+            body.pop(REGION_TOPICS, None)
+        return body
 
 
 class CreateDownloadTaskRequest(TLSRequest):
@@ -1583,11 +1643,13 @@ class CreateLogBackFlowTaskRequest(TLSRequest):
             return False
         if self.shipper_to_tos_info is not None and self.shipper_to_agent_loop_info is not None:
             return False
-        return self.schedule_sql_task_info is None
+        return self.schedule_sql_task_info is None and self.etl_task_info.target_resources[0].role_trn is None
 
     def get_api_input(self):
+        if self.schedule_sql_task_info is not None:
+            raise TLSException(error_code="InvalidArgument",
+                               error_message="ScheduleSqlTaskInfo is not supported for creation. Use ETLTaskInfo.")
         body = super(CreateLogBackFlowTaskRequest, self).get_api_input()
-        body.pop(SCHEDULE_SQL_TASK_INFO, None)
         body.pop(snake_to_pascal("etl_task_info"), None)
         if self.log_back_flow_task_source is not None:
             body[LOG_BACK_FLOW_TASK_SOURCE] = self.log_back_flow_task_source.json()
@@ -1614,7 +1676,7 @@ class DescribeLogBackFlowTasksRequest(TLSRequest):
     def __init__(self, page_number: int = None, page_size: int = None, topic_id_list: List[str] = None,
                  task_id: str = None, task_name: str = None, status: str = None,
                  schedule_sql_task_id: str = None, shipper_id: str = None,
-                 etl_task_id: str = None):
+                 etl_task_id: str = None, iam_project_name: str = None):
         self.page_number = page_number
         self.page_size = page_size
         self.topic_id_list = topic_id_list
@@ -1624,6 +1686,7 @@ class DescribeLogBackFlowTasksRequest(TLSRequest):
         self.schedule_sql_task_id = schedule_sql_task_id
         self.shipper_id = shipper_id
         self.etl_task_id = etl_task_id
+        self.iam_project_name = iam_project_name
 
     def check_validation(self):
         if self.schedule_sql_task_id is not None:
@@ -1640,6 +1703,9 @@ class DescribeLogBackFlowTasksRequest(TLSRequest):
         )
 
     def get_api_input(self):
+        if self.schedule_sql_task_id is not None:
+            raise TLSException(error_code="InvalidArgument",
+                               error_message="ScheduleSQLTaskId is not supported as a filter. Use ETLTaskId.")
         params = {}
         if self.page_number is not None:
             params[PAGE_NUMBER] = self.page_number
@@ -1657,6 +1723,8 @@ class DescribeLogBackFlowTasksRequest(TLSRequest):
             params[LOG_BACK_FLOW_ETL_TASK_ID] = self.etl_task_id
         if self.shipper_id is not None:
             params[SHIPPER_ID] = self.shipper_id
+        if self.iam_project_name is not None:
+            params[IAM_PROJECT_NAME] = self.iam_project_name
         return params
 
 
@@ -1680,6 +1748,8 @@ class ModifyLogBackFlowTaskRequest(TLSRequest):
             return False
         if self.etl_task_info is not None and not _valid_log_back_flow_etl_task_info(self.etl_task_info):
             return False
+        if self.etl_task_info is not None and self.etl_task_info.target_resources[0].role_trn is not None:
+            return False
         if self.query_params is not None and not self.query_params.fields:
             return False
         if self.shipper_to_tos_info is not None and self.shipper_to_agent_loop_info is not None:
@@ -1687,8 +1757,10 @@ class ModifyLogBackFlowTaskRequest(TLSRequest):
         return self.schedule_sql_task_info is None
 
     def get_api_input(self):
+        if self.schedule_sql_task_info is not None:
+            raise TLSException(error_code="InvalidArgument",
+                               error_message="ScheduleSqlTaskInfo is not supported for modification. Use ETLTaskInfo.")
         body = super(ModifyLogBackFlowTaskRequest, self).get_api_input()
-        body.pop(SCHEDULE_SQL_TASK_INFO, None)
         body.pop(snake_to_pascal("etl_task_info"), None)
         if self.etl_task_info is not None:
             body[ETL_TASK_INFO] = self.etl_task_info.json()
@@ -1732,6 +1804,15 @@ class DescribeShardsRequest(TLSRequest):
         if self.topic_id is None:
             return False
         return True
+
+
+class ManualMergeShardRequest(TLSRequest):
+    def __init__(self, topic_id: str, shard_id: int):
+        self.topic_id = topic_id
+        self.shard_id = shard_id
+
+    def check_validation(self):
+        return self.topic_id is not None and self.shard_id is not None
 
 
 class ManualShardSplitRequest(TLSRequest):
@@ -2374,6 +2455,19 @@ class DeleteRuleFromHostGroupsRequest(TLSRequest):
         return True
 
 
+def _serialize_alarm_receiver_headers(body):
+    receiver_groups = [body.get("Receivers", [])]
+    receiver_groups.extend(rule.get("ReceiverInfos", []) for rule in body.get("NoticeRules", []))
+    for receivers in receiver_groups:
+        for receiver in receivers:
+            for header in receiver.get("GeneralWebhookHeaders", []):
+                if "Key" in header:
+                    header["key"] = header.pop("Key")
+                if "Value" in header:
+                    header["value"] = header.pop("Value")
+    return body
+
+
 class CreateAlarmNotifyGroupRequest(TLSRequest):
     def __init__(self, alarm_notify_group_name: str, notify_type: List[str] = None, receivers: List[Receiver] = None,
                  iam_project_name: str = None, notice_rules: List[NoticeRule] = None):
@@ -2434,7 +2528,7 @@ class CreateAlarmNotifyGroupRequest(TLSRequest):
             for notice_rule in self.notice_rules:
                 body['NoticeRules'].append(notice_rule.json())
 
-        return body
+        return _serialize_alarm_receiver_headers(body)
 
 
 class DeleteAlarmNotifyGroupRequest(TLSRequest):
@@ -2510,7 +2604,7 @@ class ModifyAlarmNotifyGroupRequest(TLSRequest):
             for notice_rule in self.notice_rules:
                 body['NoticeRules'].append(notice_rule.json())
 
-        return body
+        return _serialize_alarm_receiver_headers(body)
 
 
 class DescribeAlarmNotifyGroupsRequest(TLSRequest):
@@ -2767,13 +2861,14 @@ class ModifyAlarmRequest(SetAlarmRequest):
 
 
 class DescribeAlarmsRequest(TLSRequest):
-    def __init__(self, project_id: str, alarm_name: str = None, alarm_id: str = None, topic_name: str = None,
+    def __init__(self, project_id: str = None, alarm_name: str = None, alarm_id: str = None, topic_name: str = None,
                  topic_id: str = None, status: bool = None, page_number: int = 1, page_size: int = 20,
                  project_name: str = None, alarm_policy_id: str = None, alarm_disabled: bool = None,
                  severity: str = None, iam_project_name: str = None):
         """
-        :param project_id: 日志项目 ID
+        :param project_id: 日志项目 ID，可选
         :type project_id: string
+        :param iam_project_name: IAM 项目名称，可选
         :param alarm_name:告警策略名称
         :type alarm_name:str
         :param alarm_id:告警策略 ID
@@ -2809,14 +2904,12 @@ class DescribeAlarmsRequest(TLSRequest):
         :return: 参数是否合法
         :rtype: bool
         """
-        if self.project_id is None:
-            return False
         return True
 
     def get_api_input(self):
-        body = {
-            PROJECT_ID: self.project_id,
-        }
+        body = {}
+        if self.project_id is not None:
+            body[PROJECT_ID] = self.project_id
         if self.alarm_name is not None:
             body[ALARM_NAME] = self.alarm_name
         if self.alarm_id is not None:
@@ -2997,10 +3090,10 @@ class ModifyConsumerGroupRequest(TLSRequest):
 
 
 class DescribeConsumerGroupsRequest(TLSRequest):
-    def __init__(self, project_id: str, page_number: int = 1, page_size: int = 20, consumer_group_name: str = None,
+    def __init__(self, project_id: str = None, page_number: int = 1, page_size: int = 20, consumer_group_name: str = None,
                  project_name: str = None, topic_id: str = None, topic_name: str = None, iam_project_name: str = None):
         """
-        :param project_id: 日志项目ID
+        :param project_id: 可选的日志项目 ID
         :type project_id: str
         :param page_number: 分页查询时的页码
         :type page_number: int
@@ -3027,11 +3120,8 @@ class DescribeConsumerGroupsRequest(TLSRequest):
         self.iam_project_name = iam_project_name
 
     def check_validation(self):
-        """
-        :return: 参数是否合法
-        :rtype: bool
-        """
-        return self.project_id is not None
+        """所有筛选条件均为可选，分页参数由服务端校验。"""
+        return True
 
 
 class ConsumerHeartbeatRequest(TLSRequest):
@@ -3284,7 +3374,7 @@ class CreateImportTaskRequest(TLSRequest):
 
     def get_api_input(self):
         body = super(CreateImportTaskRequest, self).get_api_input()
-        del body[PROJECT_ID]
+        body.pop(PROJECT_ID, None)
         if self.project_id is not None:
             body[PROJECT_ID_UPPERCASE] = self.project_id
         del body[TOPIC_ID]
@@ -3595,6 +3685,25 @@ class DescribeShippersRequest(TLSRequest):
         self.page_size = page_size
 
 
+_ETL_TARGET_REQUIRED_FIELDS = (
+    (TARGET_ALIAS, "alias"), (TARGET_TOPIC_ID, "topic_id"), (TARGET_REGION, "region"),
+)
+_ETL_TARGET_REQUEST_FIELDS = _ETL_TARGET_REQUIRED_FIELDS + (
+    (TARGET_ROLE_TRN, "role_trn"), ("ServiceTrn", "service_trn"), ("ProxyPoint", "proxy_point"),
+    ("Endpoint", "endpoint"), ("EnableMedia", "enable_media"),
+)
+
+
+def _etl_target_request_body(resource):
+    source = resource if isinstance(resource, dict) else resource.json()
+    body = {}
+    for wire_key, attribute in _ETL_TARGET_REQUEST_FIELDS:
+        value = source.get(wire_key, source.get(attribute))
+        if value is not None:
+            body[wire_key] = value
+    return body
+
+
 class ModifyETLTaskRequest(TLSRequest):
     def __init__(self, task_id: str, name: str = None, description: str = None,
                  script: str = None, target_resources: List = None):
@@ -3607,8 +3716,8 @@ class ModifyETLTaskRequest(TLSRequest):
         :type description: str, optional
         :param script: 加工规则
         :type script: str, optional
-        :param target_resources: 输出目标的相关信息
-        :type target_resources: List[TargetResource], optional
+        :param target_resources: 输出目标，可使用 TargetResource、查询返回的 TargetResourceInfo 或字典
+        :type target_resources: list, optional
         """
         self.task_id = task_id
         self.name = name
@@ -3627,9 +3736,7 @@ class ModifyETLTaskRequest(TLSRequest):
         body = super(ModifyETLTaskRequest, self).get_api_input()
 
         if self.target_resources is not None:
-            body[ETL_TARGET_RESOURCES] = []
-            for target_resource in self.target_resources:
-                body[ETL_TARGET_RESOURCES].append(target_resource.json())
+            body[ETL_TARGET_RESOURCES] = [_etl_target_request_body(resource) for resource in self.target_resources]
 
         return body
 
@@ -3970,6 +4077,11 @@ class SearchTracesRequest(TLSRequest):
         # 始终使用字典表示查询条件，便于在请求体中直接序列化
         self.query = query or {}
 
+    def get_api_input(self):
+        body = super(SearchTracesRequest, self).get_api_input()
+        body[QUERY] = {LIMIT: 10, **self.query}
+        return body
+
     def check_validation(self):
         """
         :return: 参数是否合法
@@ -4034,9 +4146,9 @@ class ModifyAlarmWebhookIntegrationRequest(TLSRequest):
             for header in self.webhook_headers:
                 header_dict = {}
                 if header.key is not None:
-                    header_dict[KEY] = header.key
+                    header_dict["key"] = header.key
                 if header.value is not None:
-                    header_dict[VALUE] = header.value
+                    header_dict["value"] = header.value
                 body[WEBHOOK_HEADERS].append(header_dict)
 
         return body
@@ -4096,9 +4208,9 @@ class CreateAlarmWebhookIntegrationRequest(TLSRequest):
             for header in self.webhook_headers:
                 header_dict = {}
                 if header.key is not None:
-                    header_dict[KEY] = header.key
+                    header_dict["key"] = header.key
                 if header.value is not None:
-                    header_dict[VALUE] = header.value
+                    header_dict["value"] = header.value
                 body[WEBHOOK_HEADERS].append(header_dict)
 
         return body
@@ -4303,7 +4415,7 @@ class CreateETLTaskRequest(TLSRequest):
         :type source_topic_id: str
         :param script: 数据加工规则
         :type script: str
-        :param target_resources: 输出目标的相关信息数组
+        :param target_resources: 输出目标，可使用 TargetResource、查询返回的 TargetResourceInfo 或字典
         :type target_resources: list
         :param task_type: 任务类型，固定为Resident（常驻任务）
         :type task_type: str
@@ -4337,59 +4449,28 @@ class CreateETLTaskRequest(TLSRequest):
                 self.enable is None):
             return False
 
-        # 验证 target_resources 格式（仅做基础结构校验，不做范围与跨账号约束）
         if not isinstance(self.target_resources, list):
             return False
 
         for resource in self.target_resources:
+            if isinstance(resource, (TargetResource, TargetResourceInfo)):
+                continue
             if not isinstance(resource, dict):
                 return False
-            if 'alias' not in resource or 'topic_id' not in resource or 'region' not in resource:
+            if any(wire_key not in resource and attribute not in resource
+                   for wire_key, attribute in _ETL_TARGET_REQUIRED_FIELDS):
                 return False
 
         return True
 
     def get_api_input(self):
-        """构造 CreateETLTask 请求体
-
-        - 确保 DSL 字段键名为 `DSLType`（而非默认的 `DslType`）；
-        - 规范化 TargetResources 数组中每个元素的键名为 `Alias` / `TopicId` / `Region` / `RoleTrn`。
-        """
         body = super(CreateETLTaskRequest, self).get_api_input()
 
-        # 修正 DSLType 键名
         if "DslType" in body:
             body[DSL_TYPE] = body.pop("DslType")
 
-        # 规范化 TargetResources 结构
         if self.target_resources is not None:
-            normalized_resources = []
-            for resource in self.target_resources:
-                if isinstance(resource, TargetResource):
-                    # 使用数据类的 json() 确保键名为 Alias/TopicId/Region/RoleTrn
-                    normalized_resources.append(resource.json())
-                elif isinstance(resource, dict):
-                    alias = resource.get("Alias") or resource.get("alias")
-                    topic_id = resource.get("TopicId") or resource.get("topic_id")
-                    region = resource.get("Region") or resource.get("region")
-                    role_trn = resource.get("RoleTrn") or resource.get("role_trn")
-
-                    normalized = {}
-                    if alias is not None:
-                        normalized[TARGET_ALIAS] = alias
-                    if topic_id is not None:
-                        normalized[TARGET_TOPIC_ID] = topic_id
-                    if region is not None:
-                        normalized[TARGET_REGION] = region
-                    if role_trn is not None:
-                        normalized[TARGET_ROLE_TRN] = role_trn
-
-                    normalized_resources.append(normalized)
-                else:
-                    # 保持兼容：对非 dict/TargetResource 类型直接透传
-                    normalized_resources.append(resource)
-
-            body[ETL_TARGET_RESOURCES] = normalized_resources
+            body[ETL_TARGET_RESOURCES] = [_etl_target_request_body(resource) for resource in self.target_resources]
 
         return body
 
@@ -4739,6 +4820,7 @@ class ListTagsForResourcesRequest(TLSRequest):
         - 规范化 TagFilters 内部结构为 [{"Key": ..., "Values": [...]}]。
         """
         body = super(ListTagsForResourcesRequest, self).get_api_input()
+        body.setdefault("MaxResults", 20)
 
         if self.tag_filters is not None:
             normalized_filters = []

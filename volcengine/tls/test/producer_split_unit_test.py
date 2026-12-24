@@ -26,6 +26,15 @@ class ProducerSplitUnitTest(unittest.TestCase):
         producer.dispatcher = _CaptureDispatcher()
         return producer
 
+    def test_send_logs_v2_rejects_empty_iterators_like_empty_lists(self):
+        producer = self._new_producer()
+        for logs in ([], iter(()), (log for log in ())):
+            with self.subTest(kind=type(logs).__name__):
+                with self.assertRaises(TLSException) as error:
+                    producer.send_logs_v2(None, "topic", None, None, logs, None)
+                self.assertEqual(error.exception.error_code, "InvalidArgument")
+        self.assertEqual(producer.dispatcher.groups, [])
+
     def test_split_by_count(self):
         producer = self._new_producer()
         logs = [PutLogsV2LogContent(time=1, log_dict={"k": "v"}) for _ in range(25000)]

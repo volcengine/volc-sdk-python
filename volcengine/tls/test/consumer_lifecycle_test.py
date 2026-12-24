@@ -317,6 +317,7 @@ class ConsumerLifecycleTest(unittest.TestCase):
 
     def test_checkpoint_failure_after_stop_deadline_can_exit_and_restart(self):
         service = _ControlledService()
+        service.heartbeat_shards = [ConsumeShard("topic", 0)]
         consumer = TLSConsumer(_config("core"), service, _Processor())
         manager = consumer.checkpoint_manager
         manager.add_checkpoint(CheckpointInfo("checkpoint", ConsumeShard("topic", 0)))
@@ -334,6 +335,7 @@ class ConsumerLifecycleTest(unittest.TestCase):
             self.assertTrue(old_manager.force_stop)
             _wait_until(lambda: consumer.stats_state.get_stats().state == "closed")
             _wait_until(lambda: not consumer._thread_alive(consumer.checkpoint_thread))
+            _wait_until(lambda: not consumer._thread_alive(consumer._finalizer_thread))
 
             consumer.start()
             self.assertIsNot(consumer.checkpoint_manager, old_manager)

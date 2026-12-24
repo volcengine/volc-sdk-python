@@ -7,6 +7,7 @@ from volcengine import VERSION
 install_requires = [
     "requests>=2.25.1",
     "retry>=0.9.2,<1.0.0",
+    "redo>=2.0.4,<3.0.0",
     "pytz>=2020.5",
     "pycryptodome>=3.9.9,<4.0.0",
     "protobuf>=3.18.3",

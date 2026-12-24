@@ -310,10 +310,6 @@ class TLSConsumer:
                 self._stop_requested = True
                 self.stats_state.mark_closing()
                 self.working_flag = False
-                self.heartbeat_runner.working_flag = False
-                heartbeat_stop = getattr(self.heartbeat_runner, "_stop_event", None)
-                if heartbeat_stop is not None:
-                    heartbeat_stop.set()
             return
         try:
             deadline = time.monotonic() + self.consumer_config.stop_timeout
@@ -321,10 +317,6 @@ class TLSConsumer:
                 self._stop_requested = True
                 self.stats_state.mark_closing()
                 self.working_flag = False
-                self.heartbeat_runner.working_flag = False
-                heartbeat_stop = getattr(self.heartbeat_runner, "_stop_event", None)
-                if heartbeat_stop is not None:
-                    heartbeat_stop.set()
                 wait_for_start = self._start_in_progress
                 start_done = self._start_done
 
@@ -350,6 +342,7 @@ class TLSConsumer:
         while True:
             live = [thread for thread in self._background_threads()
                     if thread is not self.checkpoint_thread
+                    and thread is not self.heartbeat_thread
                     and self._thread_alive(thread)]
             if not live and not self._business_workers_active():
                 break
@@ -359,22 +352,27 @@ class TLSConsumer:
                 break
             time.sleep(min(remaining, 0.02))
 
-        if not timed_out:
-            # A finishing shard may have published its final checkpoint. Only
-            # after all shard/main/heartbeat work settles do we stop draining.
-            self.checkpoint_manager.working_flag = False
-            stop_event = getattr(self.checkpoint_manager, "_stop_event", None)
-            if stop_event is not None:
-                stop_event.set()
-            if self._join_until(self.checkpoint_thread, deadline):
-                timed_out = True
+        # Keep refreshing the group lease through the final callback and flush.
+        if timed_out:
+            self.checkpoint_manager.force_stop = True
+        self.checkpoint_manager.working_flag = False
+        checkpoint_stop = getattr(self.checkpoint_manager, "_stop_event", None)
+        if checkpoint_stop is not None:
+            checkpoint_stop.set()
+        if self._join_until(self.checkpoint_thread, deadline):
+            self.checkpoint_manager.force_stop = True
+            timed_out = True
+
+        self.heartbeat_runner.working_flag = False
+        heartbeat_stop = getattr(self.heartbeat_runner, "_stop_event", None)
+        if heartbeat_stop is not None:
+            heartbeat_stop.set()
+        if self._join_until(self.heartbeat_thread, deadline):
+            timed_out = True
 
         if timed_out or not self._all_background_stopped():
             # Keep the state Closing/weak.  A daemon finalizer publishes the
             # immutable final snapshot only after every registered task exits.
-            # Stop a best-effort checkpoint drain after the deadline.  This
-            # does not interrupt a transport call already in progress.
-            self.checkpoint_manager.force_stop = True
             self._start_finalizer()
             return
 
@@ -503,7 +501,6 @@ class TLSConsumer:
                 if worker.load_status() == ConsumerStatus.WAIT_FOR_RESTART:
                     try:
                         self.heartbeat_runner.upload_heartbeat()
-                        self.checkpoint_manager.upload_checkpoint()
                         break
                     except Exception as error:
                         self.logger.error(error)
@@ -532,8 +529,10 @@ class TLSConsumer:
 
         for key, shard in shard_map.items():
             existing = self.worker_map.get(key)
-            if (existing is not None
-                    and existing.load_status() == ConsumerStatus.WAIT_FOR_RESTART):
+            if existing is not None and (
+                    existing.load_status() == ConsumerStatus.WAIT_FOR_RESTART
+                    or (existing.shard is not shard and not self.heartbeat_runner.can_submit_checkpoint(
+                        existing.shard, from_worker=True))):
                 release = getattr(existing, "release_held_on_revoke", None)
                 if release is not None:
                     try:

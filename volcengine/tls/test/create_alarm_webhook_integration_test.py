@@ -112,11 +112,11 @@ class TestCreateAlarmWebhookIntegration(unittest.TestCase):
         self.assertEqual(len(api_input["WebhookHeaders"]), 2)
         self.assertEqual(
             api_input["WebhookHeaders"][0],
-            {"Key": "Content-Type", "Value": "application/json"},
+            {"key": "Content-Type", "value": "application/json"},
         )
         self.assertEqual(
             api_input["WebhookHeaders"][1],
-            {"Key": "Authorization", "Value": "Bearer AUTH_PLACEHOLDER"},
+            {"key": "Authorization", "value": "Bearer AUTH_PLACEHOLDER"},
         )
 
     @patch("volcengine.tls.TLSService.TLSService._TLSService__request")

@@ -87,6 +87,7 @@ DESCRIBE_PROCESSOR_FUNCTIONS = "/DescribeProcessorFunctions"
 
 DESCRIBE_SHARDS = "/DescribeShards"
 MANUAL_SHARD_SPLIT = "/ManualShardSplit"
+MANUAL_MERGE_SHARD = "/ManualMergeShard"
 
 CREATE_HOST_GROUP = "/CreateHostGroup"
 DELETE_HOST_GROUP = "/DeleteHostGroup"
@@ -228,6 +229,8 @@ MODIFY_TIME = "ModifyTime"
 PROJECT_ID = "ProjectId"
 PROJECT_NAME = "ProjectName"
 REGION = "Region"
+REGION_TOPICS = "RegionTopics"
+X_TLS_IS_MULTI_TOPIC_SEARCH = "X-Tls-IsMultiTopicSearch"
 IS_FULL_NAME = "IsFullName"
 PROJECTS = "Projects"
 

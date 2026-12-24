@@ -6,16 +6,9 @@ from __future__ import print_function
 import json
 import struct
 
+from google.protobuf.message import DecodeError
 from volcengine.tls import log_content_patch
 from volcengine.tls.util import TLSUtil
-
-try:
-    import lz4.block as lz4
-except ImportError:
-    try:
-        import lz4
-    except ImportError:
-        lz4 = None
 
 try:
     import zlib
@@ -26,6 +19,18 @@ from requests import Response
 
 from volcengine.tls.log_pb2 import LogGroupList
 from volcengine.tls.data import *
+from volcengine.tls.tls_exception import TLSException
+from volcengine.tls.tls_requests import _LZ4_UNAVAILABLE_MESSAGE, lz4
+
+_ORIGINAL_PAYLOAD_ERRORS = (DecodeError, UnicodeDecodeError, struct.error)
+if lz4 is not None and hasattr(lz4, "LZ4BlockError"):
+    _ORIGINAL_PAYLOAD_ERRORS += (lz4.LZ4BlockError,)
+if zlib is not None:
+    _ORIGINAL_PAYLOAD_ERRORS += (zlib.error,)
+
+
+class _OriginalLogDecodeError(DecodeError):
+    pass
 
 
 class TLSResponse:
@@ -330,9 +335,17 @@ class CreateProcessorResponse(TLSResponse):
         return self.processor_id
 
 
-class DeleteProcessorResponse(TLSResponse):
+class _ProcessorMessageResponse(TLSResponse):
     def __init__(self, response: Response):
-        super(DeleteProcessorResponse, self).__init__(response)
+        super(_ProcessorMessageResponse, self).__init__(response)
+        self.message = self.response.get("Message")
+
+    def get_message(self):
+        return self.message
+
+
+class DeleteProcessorResponse(_ProcessorMessageResponse):
+    pass
 
 
 class ModifyProcessorResponse(TLSResponse):
@@ -382,9 +395,8 @@ class ExecProcessorResponse(TLSResponse):
         return self.error
 
 
-class OperateProcessorResponse(TLSResponse):
-    def __init__(self, response: Response):
-        super(OperateProcessorResponse, self).__init__(response)
+class OperateProcessorResponse(_ProcessorMessageResponse):
+    pass
 
 
 class DescribeTopicsByProcessorResponse(TLSResponse):
@@ -403,19 +415,16 @@ class DescribeTopicsByProcessorResponse(TLSResponse):
         return self.items
 
 
-class BindTopicProcessorResponse(TLSResponse):
-    def __init__(self, response: Response):
-        super(BindTopicProcessorResponse, self).__init__(response)
+class BindTopicProcessorResponse(_ProcessorMessageResponse):
+    pass
 
 
-class BatchBindTopicsResponse(TLSResponse):
-    def __init__(self, response: Response):
-        super(BatchBindTopicsResponse, self).__init__(response)
+class BatchBindTopicsResponse(_ProcessorMessageResponse):
+    pass
 
 
-class UnbindTopicProcessorResponse(TLSResponse):
-    def __init__(self, response: Response):
-        super(UnbindTopicProcessorResponse, self).__init__(response)
+class UnbindTopicProcessorResponse(_ProcessorMessageResponse):
+    pass
 
 
 class DescribeProcessorBindingsResponse(TLSResponse):
@@ -438,8 +447,11 @@ class DescribeProcessorFunctionsResponse(TLSResponse):
     def __init__(self, response: Response):
         super(DescribeProcessorFunctionsResponse, self).__init__(response)
         self.functions = {}
-        for group, functions in self.response.get(FUNCTIONS, {}).items():
-            self.functions[group] = [
+        groups = self.response.get(FUNCTIONS)
+        if groups is None:
+            return
+        for group, functions in groups.items():
+            self.functions[group] = [] if functions is None else [
                 ProcessorFunctionInfo.set_attributes(function)
                 for function in functions
             ]
@@ -490,20 +502,47 @@ class ConsumeLogsResponse(TLSResponse):
 
             self.pb_message = LogGroupList()
             if original and str(self.headers.get(X_TLS_ORIGINAL, "")).lower() == "true":
-                log_content_patch.ParseRawLogGroupListListFromString(
-                    self.pb_message, pb_message, self._decompress_log_group_list)
+                data_type = str(self.headers.get("x-tls-log-data-type", "")).lower()
+                if data_type not in ("", "pb"):
+                    raise DecodeError("Unsupported original ConsumeLogs data type")
+                try:
+                    log_content_patch.ParseRawLogGroupListListFromString(
+                        self.pb_message, pb_message, self._decompress_original_log_group_list, self.x_tls_count)
+                except _ORIGINAL_PAYLOAD_ERRORS as error:
+                    raise _OriginalLogDecodeError(str(error)) from error
             else:
                 pb_message = self._decompress_log_group_list(
-                    compression, int(self.headers.get(X_TLS_BODYRAWSIZE, 0) or 0), pb_message)
+                    (compression or "").lower(), int(self.headers.get(X_TLS_BODYRAWSIZE, 0) or 0), pb_message)
                 try:
                     self.pb_message.ParseFromString(pb_message)
-                except Exception as e:
+                except (DecodeError, UnicodeDecodeError):
                     log_content_patch.ParseLogGroupListFromString(self.pb_message, pb_message)
+                if len(self.pb_message.log_groups) != self.x_tls_count:
+                    raise DecodeError("LogGroupList group count does not match x-tls-count")
             self.logs = self.pb_message
+        elif self.x_tls_count != 0:
+            raise DecodeError("ConsumeLogs response has no protobuf body for nonzero x-tls-count")
+
+    @staticmethod
+    def _decompress_original_log_group_list(compression: str, raw_size: int, pb_message: bytes) -> bytes:
+        if compression not in ("", "none", LZ4, ZLIB):
+            raise ValueError("Unsupported original ConsumeLogs compression: " + compression)
+        try:
+            return ConsumeLogsResponse._decompress_log_group_list(compression, raw_size, pb_message)
+        except ValueError as error:
+            if compression != LZ4:
+                raise
+            # The legacy lz4a backend uses ValueError for corrupt LZ4 blocks.
+            raise DecodeError(str(error)) from error
 
     @staticmethod
     def _decompress_log_group_list(compression: str, raw_size: int, pb_message: bytes) -> bytes:
         if compression == LZ4:
+            # The server emits no compressed bytes for an empty LZ4 page.
+            if raw_size == 0 and not pb_message:
+                return pb_message
+            if lz4 is None:
+                raise TLSException(error_code="UnsupportedLZ4", error_message=_LZ4_UNAVAILABLE_MESSAGE)
             return lz4.decompress(struct.pack('<I', raw_size) + pb_message)
         if compression == ZLIB:
             return zlib.decompress(pb_message)
@@ -737,9 +776,10 @@ class DescribeLogBackFlowTasksResponse(TLSResponse):
         super(DescribeLogBackFlowTasksResponse, self).__init__(response)
 
         self.total = self.response[TOTAL]
-        self.log_back_flow_tasks = []
-        for task in self.response[LOG_BACK_FLOW_TASKS]:
-            self.log_back_flow_tasks.append(LogBackFlowTaskInfo.set_attributes(data=task))
+        tasks = self.response[LOG_BACK_FLOW_TASKS]
+        self.log_back_flow_tasks = [] if tasks is None else [
+            LogBackFlowTaskInfo.set_attributes(data=task) for task in tasks
+        ]
 
 
 class ModifyLogBackFlowTaskResponse(TLSResponse):
@@ -789,6 +829,10 @@ class ManualShardSplitResponse(TLSResponse):
         :rtype: List[QueryResp]
         """
         return self.shards
+
+
+class ManualMergeShardResponse(ManualShardSplitResponse):
+    pass
 
 
 class CreateHostGroupResponse(TLSResponse):
@@ -874,7 +918,8 @@ class DescribeHostGroupsResponseV2(TLSResponse):
         self.total = self.response[TOTAL]
         self.host_group_hosts_rules_infos = []
         host_group_hosts_rules_infos = self.response[HOST_GROUP_HOSTS_RULES_INFOS]
-
+        if host_group_hosts_rules_infos is None:
+            return
         for i in range(len(host_group_hosts_rules_infos)):
             self.host_group_hosts_rules_infos.append(
                 HostGroupHostsRulesInfoV2.set_attributes(data=host_group_hosts_rules_infos[i]))
@@ -1034,9 +1079,10 @@ class DescribeBoundHostGroupsResponse(TLSResponse):
         super(DescribeBoundHostGroupsResponse, self).__init__(response)
 
         self.total = self.response[TOTAL]
-        self.host_group_infos = []
-        for host_group_info in self.response[HOST_GROUP_INFOS]:
-            self.host_group_infos.append(HostGroupInfo.set_attributes(data=host_group_info))
+        host_group_infos = self.response[HOST_GROUP_INFOS]
+        self.host_group_infos = [] if host_group_infos is None else [
+            HostGroupInfo.set_attributes(data=info) for info in host_group_infos
+        ]
 
 
 class DescribeRulesResponse(TLSResponse):
@@ -1409,8 +1455,9 @@ class DescribeShipperResponse(TLSResponse):
         self.kafka_shipper_info = None
         if KAFKA_SHIPPER_INFO in self.response and self.response[KAFKA_SHIPPER_INFO]:
             self.kafka_shipper_info = KafkaShipperInfo.set_attributes(data=self.response[KAFKA_SHIPPER_INFO])
-        self.dashboard_id = self.response[DASHBOARD_ID]
+        self.dashboard_id = self.response.get(DASHBOARD_ID)
         self.role_trn = self.response[ROLE_TRN]
+        self.service_trn = self.response.get("ServiceTrn")
 
     def get_shipper_id(self):
         """
@@ -1508,6 +1555,9 @@ class DescribeShipperResponse(TLSResponse):
         :rtype: str
         """
         return self.role_trn
+
+    def get_service_trn(self):
+        return self.service_trn
 
 
 class ActiveTlsAccountResponse(TLSResponse):

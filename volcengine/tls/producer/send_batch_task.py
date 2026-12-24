@@ -228,40 +228,33 @@ class SendBatchTask:
             return
 
         batch_key = self.batch_log.batch_key
+        put_logs_response = None
         try:
-            put_logs_request = PutLogsRequest(
-                batch_key.topic_id,
-                self.batch_log.log_group_list,
-                batch_key.shard_hash,
-                log_count=self.batch_log.current_batch_count,
-                earliest_log_time=self.batch_log.earliest_log_time,
-                latest_log_time=self.batch_log.latest_log_time,
-                enable_nanosecond=self.producer_config.enable_nanosecond,
-            )
-
-            if not self.calibrate_batch_size():
-                return
-            # Transport-call observations use the generation active when this
-            # attempt starts.  A batch admitted in an older generation may
-            # still send in the current generation; count the call there,
-            # while terminal settlement remains cohort-gated below.
-            call_token = self.stats_state.token() if self.stats_state is not None else 0
-            call_detail_token = (self.stats_state.detail_token()
-                                 if self.stats_state is not None else 0)
-            latency_on = call_detail_token != 0
-            stats_on = call_token != 0
-            if stats_on:
-                self.stats_state.on_send_start(token=call_token)
-            _send_start_ns = self.stats_state._clock.monotonic_ns() if latency_on else None
-            try:
-                put_logs_response = self.client.put_logs(put_logs_request)
-            finally:
-                # The call duration uses the independent current detail cohort.
-                if latency_on:
-                    _dur_ns = self.stats_state._clock.monotonic_ns() - _send_start_ns
-                    self.stats_state.observe_ns(
-                        "send_call_duration", _dur_ns,
-                        detail_token=call_detail_token)
+            calibrated = self.calibrate_batch_size()
+            if calibrated:
+                put_logs_request = PutLogsRequest(
+                    batch_key.topic_id,
+                    self.batch_log.log_group_list,
+                    batch_key.shard_hash,
+                    log_count=self.batch_log.current_batch_count,
+                    earliest_log_time=self.batch_log.earliest_log_time,
+                    latest_log_time=self.batch_log.latest_log_time,
+                    enable_nanosecond=self.producer_config.enable_nanosecond,
+                )
+                # Transport observations belong to the current generation.
+                call_token = self.stats_state.token() if self.stats_state is not None else 0
+                call_detail_token = self.stats_state.detail_token() if self.stats_state is not None else 0
+                latency_on = call_detail_token != 0
+                stats_on = call_token != 0
+                if stats_on:
+                    self.stats_state.on_send_start(token=call_token)
+                _send_start_ns = self.stats_state._clock.monotonic_ns() if latency_on else None
+                try:
+                    put_logs_response = self.client.put_logs(put_logs_request)
+                finally:
+                    if latency_on:
+                        _dur_ns = self.stats_state._clock.monotonic_ns() - _send_start_ns
+                        self.stats_state.observe_ns("send_call_duration", _dur_ns, detail_token=call_detail_token)
         except TLSException as e:
             if stats_on:
                 self.stats_state.on_send_end(
@@ -288,6 +281,11 @@ class SendBatchTask:
             self.memory_lock.release_temporary(
                 temporary_size, generation=self.stats_token)
 
+        if not calibrated:
+            self.handle_local_failure(
+                "MemoryLimitExceeded", "buffer full when calibrating batch size", FailureType.LOCAL_RESOURCE)
+            return
+
         if stats_on:
             self.stats_state.on_send_end(
                 success=True,
@@ -309,11 +307,6 @@ class SendBatchTask:
                     delta, self.producer_config.max_block_ms,
                     generation=self.stats_token,
                     phase=getattr(self.batch_log, "memory_phase", "send")):
-                self.handle_local_failure(
-                    "MemoryLimitExceeded",
-                    "buffer full when calibrating batch size",
-                    FailureType.LOCAL_RESOURCE,
-                )
                 return False
             self.batch_log.reserved_bytes += delta
         elif delta < 0:
@@ -395,7 +388,8 @@ class SendBatchTask:
             self.batch_log.fire_callbacks()
             return
         result = Result(attempts[-1].success, attempts, self.batch_log.attempt_count)
-        for index, callback in enumerate(callbacks):
+        first_error = None
+        for callback in callbacks:
             if metrics_on:
                 stats.on_callback_start(token=self.stats_token)
             callback_detail_token = stats.detail_token()
@@ -405,13 +399,11 @@ class SendBatchTask:
             try:
                 callback.on_complete(result)
                 success = True
-            except Exception:
-                if stats is not None:
-                    stats.record_error("callback", token=self.stats_token)
-                if metrics_on and index + 1 < n:
-                    stats.on_callback_cancelled(
-                        n - index - 1, token=self.stats_token)
-                raise
+            except Exception as error:
+                stats.record_error("callback", token=self.stats_token)
+                self.LOG.exception("producer callback failed for batch %s", self.batch_log.batch_key)
+                if first_error is None:
+                    first_error = error
             finally:
                 if callback_latency_on:
                     stats.observe_ns(
@@ -421,6 +413,8 @@ class SendBatchTask:
                 if metrics_on:
                     stats.on_callback_end(
                         success=success, token=self.stats_token)
+        if first_error is not None:
+            raise first_error
 
     def need_retry(self, failure_type: FailureType) -> bool:
         """判断是否需要重试"""

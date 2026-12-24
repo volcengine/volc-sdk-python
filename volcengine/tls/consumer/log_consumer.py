@@ -28,6 +28,7 @@ class LogConsumer:
         self.shard = consume_shard
 
         self.next_checkpoint = None
+        self._batch_start_cursor = None
         self.curr_log_group_list = None
         self.last_backoff_time = time.time()
         # Once-release token for the currently held fetched batch (if any).
@@ -127,7 +128,12 @@ class LogConsumer:
             func()
             self.set_status(done_status)
         except TLSException as e:
-            if ERROR_CONSUMER_HEARTBEAT_EXPIRED in e.error_code:
+            if err_status == ConsumerStatus.READY_TO_CONSUME:
+                # A user's callback can raise TLSException for unrelated I/O.
+                self.logger.error(e)
+                self.set_status(err_status)
+            elif ERROR_CONSUMER_HEARTBEAT_EXPIRED in e.error_code:
+                self.release_held_on_revoke()
                 self.set_status(ConsumerStatus.WAIT_FOR_RESTART)
             elif e.http_code == 429:
                 if stats is not None:
@@ -232,6 +238,7 @@ class LogConsumer:
                     if not self._revoked:
                         self.curr_log_group_list = curr_log_group_list
                         self.next_checkpoint = next_checkpoint
+                        self._batch_start_cursor = req.cursor
                     if not self._revoked and state is not None:
                         # Take ownership of a held batch only if it contains
                         # data to process. The detail token is sampled at
@@ -261,47 +268,54 @@ class LogConsumer:
         self._held_since_ns = None
         self._held_detail_token = 0
 
-    def _release_held(self):
-        """Release the held batch exactly once (idempotent across stop/error)."""
-        with self._lifecycle_lock:
-            self._release_held_locked()
-
     def release_held_on_revoke(self):
-        """Public hook: release a held batch when the worker is revoked/stopped."""
+        """Release the held batch and pending cursor when ownership ends."""
         # Lock order is worker lifecycle -> held token, matching fetch
         # publication and preventing a late fetch from acquiring after revoke.
         with self._lifecycle_lock:
+            if self._revoked:
+                return
             self._revoked = True
+            self.curr_log_group_list = None
             self._release_held_locked()
+            self.checkpoint_manager.discard_checkpoint(self.shard)
 
     def consume(self):
-        if self.curr_log_group_list is None or len(self.curr_log_group_list.log_groups) == 0:
-            # Nothing to process; release any held token so it never leaks.
-            self._release_held()
-            return
+        with self._lifecycle_lock:
+            if self._revoked:
+                return
+            batch = self.curr_log_group_list
+            if batch is None or not batch.log_groups:
+                if self.next_checkpoint != self._batch_start_cursor:
+                    self.checkpoint_manager.add_checkpoint(
+                        CheckpointInfo(self.next_checkpoint, self.shard, from_worker=True))
+                self._release_held_locked()
+                return
+            held_token = self._held_token
+            held_since_ns = self._held_since_ns
+            batch_detail_generation = self._held_detail_token
 
         state = self.stats_state
         lat = self._latency()
         generation = self._generation()
         detail_generation = self._detail_generation()
-        batch_detail_generation = self._held_detail_token
-        groups = getattr(self.curr_log_group_list, "log_groups", [])
+        groups = batch.log_groups
         group_count = len(groups)
         log_count = (sum(len(getattr(group, "logs", [])) for group in groups)
                      if generation else 0)
         # dispatch_delay: batch held -> process callback start (latency only).
-        if lat is not None and self._held_since_ns is not None and batch_detail_generation:
+        if lat is not None and held_since_ns is not None and batch_detail_generation:
             lat.observe_ns(
                 "dispatch_delay",
-                lat._clock.monotonic_ns() - self._held_since_ns,
+                lat._clock.monotonic_ns() - held_since_ns,
                 detail_token=batch_detail_generation)
         if state is not None:
-            state.on_process_start(self._held_token, generation=generation)
+            state.on_process_start(held_token, generation=generation)
         start_ns = lat._clock.monotonic_ns() if lat is not None else None
         ok = False
         try:
             self.log_processor.process(topic_id=self.shard.topic_id, shard_id=self.shard.shard_id,
-                                       log_group_list=self.curr_log_group_list)
+                                       log_group_list=batch)
             ok = True
         finally:
             if lat is not None:
@@ -310,17 +324,16 @@ class LogConsumer:
                     detail_token=detail_generation)
             if state is not None:
                 state.on_process_end(
-                    success=ok, token=self._held_token, generation=generation,
+                    success=ok, token=held_token, generation=generation,
                     logs=log_count, groups=group_count)
             if not ok and state is not None:
                 state.record_error("process", token=generation)
-        if ok:
-            # A failed callback leaves this same batch in READY_TO_CONSUME
-            # for retry, so ownership remains held. Release only after the
-            # callback succeeds or an explicit stop/revoke abandons it.
-            self._release_held()
-
-        self.checkpoint_manager.add_checkpoint(CheckpointInfo(self.next_checkpoint, self.shard))
+        with self._lifecycle_lock:
+            if not self._revoked:
+                self.checkpoint_manager.add_checkpoint(
+                    CheckpointInfo(self.next_checkpoint, self.shard, from_worker=True))
+                self.curr_log_group_list = None
+                self._release_held_locked()
 
     def backoff(self):
         return time.time() - self.last_backoff_time < 5

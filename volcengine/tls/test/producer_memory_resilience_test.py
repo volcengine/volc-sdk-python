@@ -298,6 +298,7 @@ class ProducerMemoryResilienceTest(unittest.TestCase):
             "client": _FakeClient(),
             "batches": {manager.batch_log.batch_key: manager},
             "batches_mutex": __import__("threading").Lock(),
+            "wake_mover": __import__("threading").Event(),
             "memory_limiter": config.memory_limiter,
             "failure_controller": FailureController(config.circuit_breaker),
         })()

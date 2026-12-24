@@ -1,16 +1,21 @@
+import tempfile
 import threading
 import time
 import uuid
+from array import array
+from itertools import chain
 from typing import Optional
 
-from volcengine.tls.log_pb2 import LogGroup, LogGroupList
+from volcengine.tls.log_pb2 import LogGroup
 from volcengine.tls.producer.batch_semaphore import MemoryLimiter
 from volcengine.tls.producer.log_dispatcher import LogDispatcher
 from volcengine.tls.producer.mover import Mover
-from volcengine.tls.producer.producer_model import ProducerConfig, CallBack
+from volcengine.tls.producer.producer_model import (
+    CallBack, ProducerConfig, fill_log_time, length_delimited_size,
+)
 from volcengine.tls.producer.retry_queue import RetryQueue
 from volcengine.tls.tls_exception import TLSException
-from volcengine.tls.tls_requests import PutLogsV2LogContent
+from volcengine.tls.tls_requests import PutLogsV2LogContent, _set_log_group_metadata
 from volcengine.tls.util import get_logger
 from volcengine.tls._stats.producer_state import ProducerStatsState
 from volcengine.tls.stats.snapshot import project_snapshot
@@ -74,13 +79,19 @@ class TLSProducer:
         return TLSProducer(config)
 
     def send_log_v2(self, hash_key: Optional[str], topic_id: str, source: Optional[str],
-                    filename: Optional[str], log: PutLogsV2LogContent, callback: Optional[CallBack]) -> None:
-        """发送单条日志（新版本）"""
-        self.send_logs_v2(hash_key, topic_id, source, filename, [log], callback)
+                    filename: Optional[str], log: PutLogsV2LogContent, callback: Optional[CallBack],
+                    *, log_tags: Optional[dict] = None) -> None:
+        """发送单条日志，可按 PutLogsV2Logs 的格式指定组标签。"""
+        self.send_logs_v2(hash_key, topic_id, source, filename, [log], callback, log_tags=log_tags)
 
     def send_logs_v2(self, hash_key: Optional[str], topic_id: str, source: Optional[str],
-                     filename: Optional[str], logs: [PutLogsV2LogContent], callback: Optional[CallBack]) -> None:
-        """发送多条日志（新版本）"""
+                     filename: Optional[str], logs: [PutLogsV2LogContent], callback: Optional[CallBack],
+                     *, log_tags: Optional[dict] = None) -> None:
+        """发送多条日志，拆分后的每个组保留同一份组标签。
+
+        所有日志组完成校验后才开始入队。入队过程中若遇到关闭或等待内存超时，
+        此前已接受的日志组仍会通过原回调报告结果。
+        """
         stats = self.stats_state
         stats_on = stats is not None and stats.enabled
         # 检查参数
@@ -94,105 +105,122 @@ class TLSProducer:
                 stats.on_rejected("circuit")
             return
 
-        max_log_group_count = ProducerConfig.MAX_LOG_GROUP_COUNT
-        max_log_group_size = ProducerConfig.MAX_BATCH_SIZE
+        metadata = LogGroup()
+        _set_log_group_metadata(metadata, source, filename, log_tags)
+        enable_nanosecond = self.producer_config.enable_nanosecond
+        repeatable = type(logs) in (list, tuple)
+        sampled_times = array("q") if repeatable else None
 
-        def _varint_len(x: int) -> int:
-            if x < 0:
-                return 10
-            n = 1
-            while x >= (1 << 7):
-                n += 1
-                x >>= 7
-            return n
+        def sample_time_ns():
+            now_ns = time.time_ns()
+            if sampled_times is not None:
+                sampled_times.append(now_ns)
+            return now_ns
 
-        def _tag_len(field_number: int) -> int:
-            return _varint_len((field_number << 3) | 2)
+        def validated_groups():
+            try:
+                for group, batch_size in self._build_log_groups(logs, metadata, enable_nanosecond, sample_time_ns):
+                    self.producer_config.check_batch_size(batch_size)
+                    yield group
+            except TLSException:
+                if stats_on:
+                    stats.on_rejected("invalid")
+                raise
 
-        log_groups_field_number = LogGroup.DESCRIPTOR.fields_by_name["logs"].number
-        log_group_list_groups_field_number = LogGroupList.DESCRIPTOR.fields_by_name["log_groups"].number
+        def submit(group):
+            self.dispatcher.add_batch(hash_key, topic_id, source, filename, group, callback)
 
-        log_group = LogGroup()
-        if source is not None:
-            log_group.source = source
-        if filename is not None:
-            log_group.filename = filename
+        groups = validated_groups()
+        first = next(groups, None)
+        if first is None:
+            if stats_on:
+                stats.on_rejected("invalid")
+            raise TLSException(error_code="InvalidArgument", error_message="logs must contain at least one record")
+        second = next(groups, None)
+        if second is None:
+            submit(first)
+            return
 
-        base_group_size = log_group.ByteSize()
-        current_estimated_group_size = base_group_size
-        current_count = 0
-        for v in logs:
-            new_log = getattr(log_group, "logs").add()
-            new_log.time = v.time
-            if v.time_ns is not None and hasattr(new_log, "TimeNs"):
-                new_log.TimeNs = v.time_ns
-            for key in v.log_dict.keys():
-                log_content = new_log.contents.add()
-                log_content.key = str(key)
-                log_content.value = str(v.log_dict[key])
+        # A second encoding pass is safe for a list or tuple with scalar fields.
+        scalar_types = (str, int, float, complex, bool, bytes, type(None))
+        if repeatable and all(
+                type(entry) is PutLogsV2LogContent
+                and type(entry.time) is int
+                and (entry.time_ns is None or type(entry.time_ns) is int)
+                and type(entry.log_dict) is dict
+                and all(type(key) in scalar_types and type(value) in scalar_types
+                        for key, value in entry.log_dict.items())
+                for entry in logs):
+            del first, second
+            for group in groups:
+                del group
 
-            current_count += 1
-            log_size = new_log.ByteSize()
-            current_estimated_group_size += _tag_len(log_groups_field_number) + _varint_len(log_size) + log_size
-            group_size = current_estimated_group_size
-            entry_size = _tag_len(log_group_list_groups_field_number) + _varint_len(group_size) + group_size
-            if entry_size > max_log_group_size:
-                if current_count == 1:
-                    actual_group_size = log_group.ByteSize()
-                    actual_entry_size = _tag_len(log_group_list_groups_field_number) + _varint_len(actual_group_size) + actual_group_size
-                    if stats_on:
-                        stats.on_rejected("invalid")
+            # Replay the exact generated timestamps used for size validation.
+            next_time_ns = iter(sampled_times).__next__
+            for group, _ in self._build_log_groups(logs, metadata, enable_nanosecond, next_time_ns):
+                submit(group)
+            return
+
+        # Preserve one-shot iterators and values with user-defined conversions.
+        sampled_times = None
+        pending = chain((first, second), groups)
+        del first, second
+        with tempfile.TemporaryFile() as stream:
+            for group in pending:
+                data = group.SerializeToString()
+                stream.write(len(data).to_bytes(4, "big"))
+                stream.write(data)
+            del group, data
+            stream.seek(0)
+            for size in iter(lambda: stream.read(4), b""):
+                submit(LogGroup.FromString(stream.read(int.from_bytes(size, "big"))))
+
+    def _build_log_groups(self, logs, metadata, enable_nanosecond, sample_time_ns):
+
+        def new_group():
+            group = LogGroup()
+            group.CopyFrom(metadata)
+            return group
+
+        base_size = metadata.ByteSize()
+        group_size = base_size
+        group = new_group()
+        for entry in logs:
+            log = group.logs.add()
+            log.time = entry.time
+            if entry.time_ns is not None:
+                log.TimeNs = entry.time_ns
+            if log.time <= 0:
+                fill_log_time(log, enable_nanosecond, sample_time_ns())
+            for key, value in entry.log_dict.items():
+                content = log.contents.add()
+                content.key = str(key)
+                content.value = str(value)
+
+            log_size = length_delimited_size(log.ByteSize())
+            if length_delimited_size(group_size + log_size) > ProducerConfig.MAX_BATCH_SIZE:
+                log = group.logs.pop()
+                if group.logs:
+                    yield group, length_delimited_size(group_size)
+                    group = new_group()
+                    group_size = base_size
+                single_log_size = length_delimited_size(group_size + log_size)
+                if single_log_size > ProducerConfig.MAX_BATCH_SIZE:
                     raise TLSException(
                         error_code="InvalidArgument",
-                        error_message=f"log size {actual_entry_size} is larger than MAX_LOG_SIZE {max_log_group_size}"
+                        error_message=f"log size {single_log_size} is larger than "
+                                      f"MAX_LOG_SIZE {ProducerConfig.MAX_BATCH_SIZE}",
                     )
-                getattr(log_group, "logs").pop()
-                current_count -= 1
-                current_estimated_group_size -= _tag_len(log_groups_field_number) + _varint_len(log_size) + log_size
-                self.dispatcher.add_batch(hash_key, topic_id, source, filename, log_group, callback)
-                log_group = LogGroup()
-                if source is not None:
-                    log_group.source = source
-                if filename is not None:
-                    log_group.filename = filename
-                base_group_size = log_group.ByteSize()
-                new_log = getattr(log_group, "logs").add()
-                new_log.time = v.time
-                if v.time_ns is not None and hasattr(new_log, "TimeNs"):
-                    new_log.TimeNs = v.time_ns
-                for key in v.log_dict.keys():
-                    log_content = new_log.contents.add()
-                    log_content.key = str(key)
-                    log_content.value = str(v.log_dict[key])
-                current_count = 1
-                current_estimated_group_size = base_group_size
-                log_size = new_log.ByteSize()
-                current_estimated_group_size += _tag_len(log_groups_field_number) + _varint_len(log_size) + log_size
-                group_size = current_estimated_group_size
-                entry_size = _tag_len(log_group_list_groups_field_number) + _varint_len(group_size) + group_size
-                if entry_size > max_log_group_size:
-                    actual_group_size = log_group.ByteSize()
-                    actual_entry_size = _tag_len(log_group_list_groups_field_number) + _varint_len(actual_group_size) + actual_group_size
-                    if stats_on:
-                        stats.on_rejected("invalid")
-                    raise TLSException(
-                        error_code="InvalidArgument",
-                        error_message=f"log size {actual_entry_size} is larger than MAX_LOG_SIZE {max_log_group_size}"
-                    )
+                group.logs.append(log)
 
-            if current_count >= max_log_group_count:
-                self.dispatcher.add_batch(hash_key, topic_id, source, filename, log_group, callback)
-                log_group = LogGroup()
-                if source is not None:
-                    log_group.source = source
-                if filename is not None:
-                    log_group.filename = filename
-                current_count = 0
-                base_group_size = log_group.ByteSize()
-                current_estimated_group_size = base_group_size
+            group_size += log_size
+            if len(group.logs) >= ProducerConfig.MAX_LOG_GROUP_COUNT:
+                yield group, length_delimited_size(group_size)
+                group = new_group()
+                group_size = base_size
 
-        if current_count > 0:
-            self.dispatcher.add_batch(hash_key, topic_id, source, filename, log_group, callback)
+        if group.logs:
+            yield group, length_delimited_size(group_size)
 
     def reset_access_key_token(self, access_key: str, secret_key: str, security_token: Optional[str]) -> None:
         """重置访问密钥和令牌"""
@@ -208,17 +236,26 @@ class TLSProducer:
 
     def start(self) -> None:
         """启动Producer"""
+        if not self._close_lock.acquire(blocking=False):
+            raise TLSException(error_code="ProducerError", error_message="producer lifecycle is changing")
         try:
-            self.dispatcher.start()
-            self.mover.start()
-        except Exception:
-            self.stats_state.set_dispatcher_running(0)
-            self.stats_state.set_mover_running(0)
-            self.stats_state.mark_failed("lifecycle")
-            raise
-        self.stats_state.set_dispatcher_running(1)
-        self.stats_state.set_mover_running(1)
-        self.stats_state.mark_started()
+            if self.dispatcher.closed or self._close_finalizer is not None:
+                raise TLSException(error_code="ProducerError", error_message="producer is closed")
+            if self.mover.ident is not None:
+                raise TLSException(error_code="ProducerError", error_message="producer is already started")
+            try:
+                self.mover.start()
+                self.dispatcher.start()
+            except Exception:
+                self.stats_state.set_dispatcher_running(0)
+                self.stats_state.set_mover_running(0)
+                self.stats_state.mark_failed("lifecycle")
+                raise
+            self.stats_state.set_dispatcher_running(1)
+            self.stats_state.set_mover_running(1)
+            self.stats_state.mark_started()
+        finally:
+            self._close_lock.release()
         self.LOG.info(f"producer {self.name} started")
 
     def get_stats(self, options):
@@ -251,6 +288,7 @@ class TLSProducer:
 
     def close(self, timeout_ms: int = 30000) -> None:
         """关闭Producer"""
+        deadline = time.monotonic() + max(0, timeout_ms) / 1000
         # A callback may call close while another close/finalizer is waiting
         # for that sender task. Never contend on _close_lock from a sender:
         # mark Closing, make the one-shot finalizer responsible for resources,
@@ -261,12 +299,14 @@ class TLSProducer:
             raise TLSException(
                 error_code="ProducerError",
                 error_message="producer close called from an active sender task")
-        with self._close_lock:
+        if not self._close_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            raise TLSException(error_code="ProducerError", error_message="producer did not drain before timeout")
+        try:
             if getattr(self.stats_state, "_frozen", False):
                 return
             self._close_in_progress = True
             try:
-                self._close_with_deadline(timeout_ms)
+                self._close_with_deadline(max(0, (deadline - time.monotonic()) * 1000))
             except Exception:
                 # A deadline only affects the caller. Close ownership remains
                 # with this instance and the one-shot finalizer joins real
@@ -275,6 +315,8 @@ class TLSProducer:
                 raise
             finally:
                 self._close_in_progress = False
+        finally:
+            self._close_lock.release()
 
     def _close_with_deadline(self, timeout_ms: int) -> None:
         self.stats_state.mark_closing()
@@ -373,7 +415,7 @@ class TLSProducer:
             pass
 
     def _close_mover(self, timeout_ms: int) -> int:
-        start_ms = time.time() * 1000
+        start_ms = time.monotonic() * 1000
 
         self.dispatcher.close()
         self.retry_queue.close()
@@ -396,11 +438,11 @@ class TLSProducer:
 
         self.LOG.info("producer mover is closed")
 
-        now_ms = time.time() * 1000
+        now_ms = time.monotonic() * 1000
         return max(0, int(timeout_ms - (now_ms - start_ms)))
 
     def _close_executor_service(self, timeout_ms: int) -> int:
-        start_ms = time.time() * 1000
+        start_ms = time.monotonic() * 1000
 
         executor_service = self.dispatcher.executor_service
         if executor_service:
@@ -410,24 +452,19 @@ class TLSProducer:
             executor_service.shutdown(wait=False)
             deadline = time.monotonic() + (max(0, timeout_ms) / 1000.0)
             while True:
-                if self.stats_state.sender_tasks_pending() == 0:
+                if self.stats_state.sender_tasks_pending() == 0 and self.memory_limiter.used() == 0:
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    self.memory_limiter.close()
                     raise TLSException(
                         error_code="ProducerError",
                         error_message="producer executor did not drain before timeout")
                 time.sleep(min(remaining, 0.01))
         self.memory_limiter.close()
-        if self.memory_limiter.used() != 0:
-            raise TLSException(
-                error_code="ProducerError",
-                error_message="producer memory did not settle before close")
 
         self.LOG.info("producer executor service is closed")
 
-        now_ms = time.time() * 1000
+        now_ms = time.monotonic() * 1000
         return max(0, int(timeout_ms - (now_ms - start_ms)))
 
     def _close_mover_unbounded(self) -> None:
@@ -447,5 +484,4 @@ class TLSProducer:
         if executor_service:
             executor_service.shutdown(wait=True)
         self.memory_limiter.close()
-        if self.memory_limiter.used() != 0:
-            raise RuntimeError("producer memory did not settle during close finalization")
+        self.memory_limiter.wait_for_release()

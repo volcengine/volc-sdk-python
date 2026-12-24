@@ -20,6 +20,7 @@ class HeartbeatRunner:
         self.tls_service = consumer.tls_service
 
         self.shards = []
+        self._assigned_shards = None
 
         self.lock = rwlock.RWLockFairD()
         self.working_flag = True
@@ -53,7 +54,24 @@ class HeartbeatRunner:
 
     def set_shards(self, shards: List[ConsumeShard]):
         with self.lock.gen_wlock():
-            self.shards = shards
+            previous = self._assigned_shards or {}
+            assigned = {}
+            for shard in shards:
+                key = (shard.topic_id, shard.shard_id)
+                assignment = previous.get(key)
+                if assignment is None:
+                    assignment = ConsumeShard(*key)
+                assigned[key] = assignment
+            # Workers keep this shard object for the lifetime of the assignment.
+            self.shards = list(assigned.values())
+            self._assigned_shards = assigned
+
+    def can_submit_checkpoint(self, shard: ConsumeShard, *, from_worker: bool = False) -> bool:
+        with self.lock.gen_rlock():
+            if self._assigned_shards is None:
+                return True
+            assignment = self._assigned_shards.get((shard.topic_id, shard.shard_id))
+            return assignment is not None and (not from_worker or assignment is shard)
 
     def upload_heartbeat(self):
         req = ConsumerHeartbeatRequest(project_id=self.consumer_config.project_id,

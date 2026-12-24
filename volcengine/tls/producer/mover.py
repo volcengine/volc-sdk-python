@@ -22,6 +22,7 @@ class Mover(threading.Thread):
         self.batches_mutex = dispatcher.batches_mutex
         self.memory_lock = dispatcher.memory_limiter
         self.failure_controller = dispatcher.failure_controller
+        self.wake_mover = dispatcher.wake_mover
         self.closed = False
         self.LOG = get_logger(__name__)
 
@@ -52,15 +53,17 @@ class Mover(threading.Thread):
 
     def handle_timeout(self) -> None:
         """处理超时批次的循环"""
-        while not self.closed:
+        while True:
+            self.wake_mover.clear()
+            if self.closed:
+                return
+            wait_ms = 1000
             try:
-                self.handle_timeout_batch()
+                wait_ms = self.handle_timeout_batch()
                 self.handle_retry_batch()
-                time.sleep(1)
             except Exception as e:
                 self.LOG.error(f"Mover {self.name} error in handle_timeout: {str(e)}")
-
-
+            self.wake_mover.wait(wait_ms / 1000)
 
     def handle_retry_batch(self) -> None:
         """处理需要重试的批次"""
@@ -72,7 +75,7 @@ class Mover(threading.Thread):
         self.LOG.debug(f"mover {self.name} handle timeout batch")
         now = int(time.time() * 1000)  # 当前时间（毫秒）
         batch_logs: List[BatchLog] = []
-        remains = self.producer_config.linger_ms
+        remains = 1000
 
         # 遍历所有批次检查超时
         with self.batches_mutex:
@@ -133,3 +136,4 @@ class Mover(threading.Thread):
     def close(self) -> None:
         self.LOG.info(f"Mover {self.name} closed")
         self.closed = True
+        self.wake_mover.set()

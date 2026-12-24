@@ -537,7 +537,8 @@ class FullTextInfo(TLSData):
 class ValueInfo(TLSData):
     def __init__(self, value_type: str, delimiter: str = None, case_sensitive: bool = False,
                  include_chinese: bool = False, sql_flag: bool = False, index_all: bool = False,
-                 json_keys=None, auto_index_flag: bool = False):
+                 json_keys=None, auto_index_flag: bool = False, index_sql_all: bool = None,
+                 description: str = None):
         self.value_type = value_type
         self.delimiter = delimiter
         self.case_sensitive = case_sensitive
@@ -545,11 +546,19 @@ class ValueInfo(TLSData):
         self.sql_flag = sql_flag
         self.index_all = index_all
         self.auto_index_flag = auto_index_flag
+        self.index_sql_all = index_sql_all
+        self.description = description
 
         if value_type == "json":
             self.json_keys = json_keys
         else:
             self.json_keys = None
+
+    def json(self):
+        data = super(ValueInfo, self).json()
+        if self.index_sql_all is not None:
+            data["IndexSQLAll"] = data.pop("IndexSqlAll")
+        return data
 
     @classmethod
     def set_attributes(cls, data: dict):
@@ -563,7 +572,7 @@ class ValueInfo(TLSData):
         auto_index_flag = data.get(AUTO_INDEX_FLAG, False)
 
         return cls(value_type, delimiter, case_sensitive, include_chinese, sql_flag,
-                   index_all, json_keys, auto_index_flag)
+                   index_all, json_keys, auto_index_flag, data.get("IndexSQLAll"), data.get(DESCRIPTION))
 
     def get_auto_index_flag(self):
         """
@@ -635,10 +644,17 @@ class AnalysisResult(TLSData):
         return cls(analysis_schema, analysis_type, analysis_data)
 
 
+class RegionTopic(TLSData):
+    def __init__(self, region: str, topic: str):
+        self.region = region
+        self.topic = topic
+
+
 class SearchResult(TLSData):
     def __init__(self, result_status: str = None, hit_count: int = None, list_over: bool = None, analysis: bool = None,
                  count: int = None, limit: int = None, context: str = None, logs: List[dict] = None,
-                 analysis_result: AnalysisResult = None, highlight: List[dict] = None, elapsed_millisecond: int = None):
+                 analysis_result: AnalysisResult = None, highlight: List[dict] = None, elapsed_millisecond: int = None,
+                 errors: List[dict] = None):
         self.result_status = result_status
         self.hit_count = hit_count
         self.list_over = list_over
@@ -650,6 +666,7 @@ class SearchResult(TLSData):
         self.analysis_result = analysis_result
         self.highlight = highlight
         self.elapsed_millisecond = elapsed_millisecond
+        self.errors = errors
 
     def get_list_over(self):
         """
@@ -732,9 +749,9 @@ class SearchResult(TLSData):
     def set_attributes(cls, data: dict):
         search_result = super(SearchResult, cls).set_attributes(data)
 
-        if ANALYSIS_RESULT in data:
-            search_result.analysis_result = AnalysisResult.set_attributes(
-                data=data[ANALYSIS_RESULT])
+        analysis_result = data.get(ANALYSIS_RESULT)
+        if analysis_result is not None:
+            search_result.analysis_result = AnalysisResult.set_attributes(data=analysis_result)
 
         # HighLight 字段在后端使用不规则大小写，pascal_to_snake 会将其转换为 "high_light"，
         # 导致默认映射不到 SearchResult.highlight 属性，这里显式修正映射关系。
@@ -915,7 +932,8 @@ class TaskInfo(TLSData):
     def __init__(self, task_id: str = None, task_name: str = None, topic_id: str = None, query: str = None,
                  start_time: str = None, end_time: str = None, data_format: str = None, task_status: str = None,
                  compression: str = None, create_time: str = None, log_size: int = None, log_count: int = None,
-                 task_type: int = None, allow_incomplete: bool = None, log_context_infos: LogContextInfos = None):
+                 task_type: int = None, allow_incomplete: bool = None, log_context_infos: LogContextInfos = None,
+                 must_complete: bool = None):
         self.task_id = task_id
         self.task_name = task_name
         self.topic_id = topic_id
@@ -931,6 +949,7 @@ class TaskInfo(TLSData):
         self.task_type = task_type
         self.allow_incomplete = allow_incomplete
         self.log_context_infos = log_context_infos
+        self.must_complete = must_complete
 
     def get_task_name(self):
         """
@@ -1030,6 +1049,9 @@ class TaskInfo(TLSData):
         """
         return self.allow_incomplete
 
+    def get_must_complete(self):
+        return self.must_complete
+
     def get_log_context_infos(self):
         """
         :return:下载上下文查询所需的日志信息
@@ -1052,8 +1074,8 @@ class TaskInfo(TLSData):
         task_status = data.get(TASK_STATUS)
         compression = data.get(COMPRESSION)
         create_time = data.get(CREATE_TIME)
-        log_size = data.get(LOG_SIZE)
-        log_count = data.get(LOG_COUNT)
+        log_size = data.get("LogSize", data.get(LOG_SIZE))
+        log_count = data.get("LogCount", data.get(LOG_COUNT))
         task_type = data.get(ETL_TASK_TYPE)
         allow_incomplete = data.get(ALLOW_INCOMPLETE)
 
@@ -1064,7 +1086,7 @@ class TaskInfo(TLSData):
 
         return cls(task_id, task_name, topic_id, query, start_time, end_time,
                    data_format, task_status, compression, create_time, log_size,
-                   log_count, task_type, allow_incomplete, log_context_infos)
+                   log_count, task_type, allow_incomplete, log_context_infos, data.get("MustComplete"))
 
 
 class HostInfo(TLSData):
@@ -2459,7 +2481,9 @@ class QueryRequest(TLSData):
         time_span_type = data.get(TIME_SPAN_TYPE)
         truncated_time = data.get(TRUNCATED_TIME)
 
-        return cls(topic_id, query, number, start_time_offset, end_time_offset, topic_name, time_span_type, truncated_time)
+        return cls(topic_id, query, number, start_time_offset, end_time_offset, topic_name,
+                   time_span_type, truncated_time, end_time_offset_unit=data.get(END_TIME_OFFSET_UNIT),
+                   start_time_offset_unit=data.get(START_TIME_OFFSET_UNIT))
 
 
 class RequestCycle(TLSData):
@@ -2856,7 +2880,7 @@ class ConsumerGroup(TLSData):
         consumer_group_name = data.get(CONSUMER_GROUP_NAME)
         heartbeat_ttl = data.get(HEARTBEAT_TTL)
         ordered_consume = data.get(ORDERED_CONSUME)
-        topic_id_list = data.get(TOPIC_ID_LIST)
+        topic_id_list = data.get("topic_id", data.get(TOPIC_ID_LIST))
         project_name = data.get(PROJECT_NAME)
 
         return cls(project_id, consumer_group_name, heartbeat_ttl, ordered_consume, topic_id_list, project_name)
@@ -2875,7 +2899,8 @@ class ConsumeShard(TLSData):
         return cls(topic_id, shard_id)
 
 class TosSourceInfo(TLSData):
-    def __init__(self, bucket: str = None, region: str = None, compress_type: str = None, prefix: str = None):
+    def __init__(self, bucket: str = None, region: str = None, compress_type: str = None, prefix: str = None,
+                 incremental: bool = None, import_archived: bool = None):
         """
         :param bucket: TOS 存储桶名称
         :type bucket: str
@@ -2890,14 +2915,21 @@ class TosSourceInfo(TLSData):
         self.region = region
         self.compress_type = compress_type
         self.prefix = prefix
+        self.incremental = incremental
+        self.import_archived = import_archived
 
     def json(self):
-        return {
+        data = {
             "bucket": self.bucket,
             "region": self.region,
             "compress_type": self.compress_type,
             "prefix": self.prefix,
         }
+        if self.incremental is not None:
+            data["incremental"] = self.incremental
+        if self.import_archived is not None:
+            data["import_archived"] = self.import_archived
+        return data
 
 class KafkaSourceInfo(TLSData):
     def __init__(self, host: str = None, topic: str = None, encode: str = None, protocol: str = None,
@@ -3045,7 +3077,8 @@ class ImportExtractRule(TLSData):
     def __init__(self, delimiter: str = None, begin_regex: str = None, keys: List[str] = None,
                  time_key: str = None, time_format: str = None, time_zone: str = None, un_match_up_load_switch: bool = None,
                  un_match_log_key: str = None, quote: str = None, time_extract_regex: str = None, skip_line_count: int = None,
-                 time_sample: str = None):
+                 time_sample: str = None, log_regex: str = None, enable_nanosecond: bool = None,
+                 filter_key_regex: List[FilterKeyRegex] = None, log_template: LogTemplate = None):
         assert (time_key is None and time_format is None) or (time_key is not None and time_format is not None)
         assert (un_match_up_load_switch is None and un_match_log_key is None) or \
                (un_match_up_load_switch is not None and un_match_log_key is not None)
@@ -3063,8 +3096,25 @@ class ImportExtractRule(TLSData):
         self.skip_line_count = skip_line_count
         self.time_sample = time_sample
 
+        self.log_regex = log_regex
+        self.enable_nanosecond = enable_nanosecond
+        self.filter_key_regex = filter_key_regex
+        self.log_template = log_template
+
+    def json(self):
+        data = super().json()
+        if self.filter_key_regex is not None:
+            data[FILTER_KEY_REGEX] = [
+                item.json() if isinstance(item, FilterKeyRegex) else item for item in self.filter_key_regex
+            ]
+        if isinstance(self.log_template, LogTemplate):
+            data[LOG_TEMPLATE] = self.log_template.json()
+        return data
+
+
 class TargetInfo(TLSData):
-    def __init__(self, region: str = None, log_type: str = None, extract_rule: ImportExtractRule = None, log_sample: str = None):
+    def __init__(self, region: str = None, log_type: str = None, extract_rule: ImportExtractRule = None,
+                 log_sample: str = None, user_define_rule: UserDefineRule = None):
         """
         :param region: 日志主题所在区域
         :type region: str
@@ -3079,18 +3129,25 @@ class TargetInfo(TLSData):
         self.log_type = log_type
         self.log_sample = log_sample
         self.extract_rule = extract_rule
+        self.user_define_rule = user_define_rule
 
     def json(self):
         target_info = super(TargetInfo, self).json()
         if self.extract_rule is not None:
             target_info[EXTRACT_RULE] = self.extract_rule.json()
+        if self.user_define_rule is not None:
+            target_info[USER_DEFINE_RULE] = self.user_define_rule.json()
         return target_info
 
     @classmethod
     def set_attributes(cls, data: dict):
         target_info = super(TargetInfo, cls).set_attributes(data)
-        if EXTRACT_RULE in data:
+        if target_info is None:
+            return None
+        if data.get(EXTRACT_RULE) is not None:
             target_info.extract_rule = ImportExtractRule.set_attributes(data=data[EXTRACT_RULE])
+        if data.get(USER_DEFINE_RULE) is not None:
+            target_info.user_define_rule = UserDefineRule.set_attributes(data=data[USER_DEFINE_RULE])
         return target_info
 
 class TaskStatistics(TLSData):
@@ -3130,7 +3187,7 @@ class ImportTaskInfo(TLSData):
         if TASK_STATISTICS in data:
             import_task_info.task_statistics = TaskStatistics.set_attributes(data=data[TASK_STATISTICS])
 
-        if IMPORT_SOURCE_INFO in data:
+        if data.get(IMPORT_SOURCE_INFO) is not None:
             import_task_info.import_source_info = ImportSourceInfo.set_attributes(data=data[IMPORT_SOURCE_INFO])
 
         if TARGET_INFO in data:
@@ -3239,9 +3296,17 @@ class ContentInfo(TLSData):
 
 
 
+class PartitionFromValue(TLSData):
+    def __init__(self, position: str = None, key: str = None, regex: str = None):
+        self.position = position
+        self.key = key
+        self.regex = regex
+
+
 class TosShipperInfo(TLSData):
     def __init__(self, bucket: str = None, prefix: str = None, max_size: int = None, compress: str = None,
-                 interval: int = None, partition_format: str = None):
+                 interval: int = None, partition_format: str = None,
+                 enable_partition_kv: bool = None, partition_from_value: PartitionFromValue = None):
         """
         :param bucket: TOS存储桶名称
         :type bucket: str, optional
@@ -3262,6 +3327,23 @@ class TosShipperInfo(TLSData):
         self.compress = compress
         self.interval = interval
         self.partition_format = partition_format
+        self.enable_partition_kv = enable_partition_kv
+        self.partition_from_value = partition_from_value
+
+    def json(self):
+        data = super(TosShipperInfo, self).json()
+        if self.enable_partition_kv is not None:
+            data["EnablePartitionKV"] = data.pop("EnablePartitionKv")
+        if isinstance(self.partition_from_value, PartitionFromValue):
+            data["PartitionFromValue"] = self.partition_from_value.json()
+        return data
+
+    @classmethod
+    def set_attributes(cls, data: dict):
+        info = super(TosShipperInfo, cls).set_attributes(data)
+        if info is not None and info.partition_from_value is not None:
+            info.partition_from_value = PartitionFromValue.set_attributes(info.partition_from_value)
+        return info
 
 
 class LogBackFlowTaskTopicSource(TLSData):
@@ -3364,7 +3446,7 @@ class LogBackFlowETLTaskInfo(TLSData):
     @classmethod
     def set_attributes(cls, data: dict):
         info = super(LogBackFlowETLTaskInfo, cls).set_attributes(data)
-        if data is not None and ETL_TARGET_RESOURCES in data:
+        if data is not None and data.get(ETL_TARGET_RESOURCES) is not None:
             info.target_resources = [
                 TargetResource.set_attributes(target) for target in data[ETL_TARGET_RESOURCES]
             ]
@@ -3396,7 +3478,7 @@ class EvaluationSetSchema(TLSData):
     @classmethod
     def set_attributes(cls, data: dict):
         schema = super(EvaluationSetSchema, cls).set_attributes(data)
-        if data is not None and FIELD_SCHEMAS in data:
+        if data is not None and data.get(FIELD_SCHEMAS) is not None:
             schema.field_schemas = [
                 EvaluationSetFieldSchema.set_attributes(field) for field in data[FIELD_SCHEMAS]
             ]
@@ -3454,7 +3536,7 @@ class EvaluationSetShipperInfo(TLSData):
         info = super(EvaluationSetShipperInfo, cls).set_attributes(data)
         if data is not None and EVALUATION_SET_SCHEMA in data:
             info.evaluation_set_schema = EvaluationSetSchema.set_attributes(data[EVALUATION_SET_SCHEMA])
-        if data is not None and FIELD_MAPPINGS in data:
+        if data is not None and data.get(FIELD_MAPPINGS) is not None:
             info.field_mappings = [
                 EvaluationSetFieldMapping.set_attributes(mapping) for mapping in data[FIELD_MAPPINGS]
             ]
@@ -3528,9 +3610,9 @@ class LogBackFlowQueryParams(TLSData):
     @classmethod
     def set_attributes(cls, data: dict):
         params = super(LogBackFlowQueryParams, cls).set_attributes(data)
-        if data is not None and FIELDS in data:
+        if data is not None and data.get(FIELDS) is not None:
             params.fields = [LogBackFlowQueryField.set_attributes(field) for field in data[FIELDS]]
-        if data is not None and FILTERS in data:
+        if data is not None and data.get(FILTERS) is not None:
             params.filters = [LogBackFlowQueryFilter.set_attributes(query_filter)
                               for query_filter in data[FILTERS]]
         return params
@@ -3640,7 +3722,7 @@ class ShipperInfo(TLSData):
                  modify_time: str = None, shipper_start_time: int = None, shipper_end_time: int = None,
                  content_info: ContentInfo = None, tos_shipper_info: TosShipperInfo = None,
                  kafka_shipper_info: KafkaShipperInfo = None, dashboard_id: str = None,
-                 role_trn: str = None):
+                 role_trn: str = None, service_trn: str = None):
         """
         :param shipper_id: 投递配置ID
         :type shipper_id: str, optional
@@ -3676,6 +3758,8 @@ class ShipperInfo(TLSData):
         :type dashboard_id: str, optional
         :param role_trn: 自定义角色的Trn
         :type role_trn: str, optional
+        :param service_trn: 服务角色的Trn
+        :type service_trn: str, optional
         """
         self.shipper_id = shipper_id
         self.shipper_name = shipper_name
@@ -3694,6 +3778,7 @@ class ShipperInfo(TLSData):
         self.kafka_shipper_info = kafka_shipper_info
         self.dashboard_id = dashboard_id
         self.role_trn = role_trn
+        self.service_trn = service_trn
 
     @classmethod
     def set_attributes(cls, data: dict):
@@ -3709,7 +3794,7 @@ class ShipperInfo(TLSData):
 
 class TargetResource(TLSData):
     def __init__(self, alias: str = None, topic_id: str = None, region: str = None, role_trn: str = None,
-                 service_trn: str = None, proxy_point: str = None, endpoint: str = None):
+                 service_trn: str = None, proxy_point: str = None, endpoint: str = None, enable_media: bool = None):
         """
         :param alias: 自定义输出目标的名称，在数据加工规则中需要使用此名称指代输出目标
         :type alias: str
@@ -3719,6 +3804,7 @@ class TargetResource(TLSData):
         :type region: str
         :param role_trn: 跨账号授权角色名
         :type role_trn: str, optional
+        :param enable_media: 是否为同地域目标复制媒体资源
         """
         self.alias = alias
         self.topic_id = topic_id
@@ -3727,6 +3813,7 @@ class TargetResource(TLSData):
         self.service_trn = service_trn
         self.proxy_point = proxy_point
         self.endpoint = endpoint
+        self.enable_media = enable_media
 
 
 class TraceInstanceInfo(TLSData):
@@ -4289,8 +4376,8 @@ class GeneralWebhookHeaderKV(TLSData):
     @classmethod
     def set_attributes(cls, data: dict):
         """从字典构造 GeneralWebhookHeaderKV 对象"""
-        key = data.get(KEY)
-        value = data.get(VALUE)
+        key = data.get("key", data.get(KEY))
+        value = data.get("value", data.get(VALUE))
         return cls(key, value)
 
 class WebhookIntegrationInfo(TLSData):
@@ -4338,7 +4425,8 @@ class WebhookIntegrationInfo(TLSData):
             webhook_integration_info.webhook_headers = []
             for header in webhook_headers:
                 webhook_integration_info.webhook_headers.append(  # pylint: disable=no-member
-                    GeneralWebhookHeaderKV(header.get(KEY), header.get(VALUE)))
+                    GeneralWebhookHeaderKV(header.get("key", header.get(KEY)),
+                                           header.get("value", header.get(VALUE))))
 
         return webhook_integration_info
 

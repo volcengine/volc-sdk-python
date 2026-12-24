@@ -75,6 +75,7 @@ class TestDescribeAlarmNotifyGroupsData(unittest.TestCase):
         self.assertEqual(len(headers), 1)
         self.assertEqual(headers[0].get_key(), "X-Test-Header")
         self.assertEqual(headers[0].get_value(), "value")
+        self.assertEqual(receiver.json()["GeneralWebhookHeaders"], receiver_payload["GeneralWebhookHeaders"])
 
         # NoticeRules 解析
         notice_rules = info.get_notice_rules()

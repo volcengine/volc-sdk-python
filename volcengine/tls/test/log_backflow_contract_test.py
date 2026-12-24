@@ -29,6 +29,7 @@ from volcengine.tls.tls_requests import (
     ModifyLogBackFlowTaskRequest,
 )
 from volcengine.tls.tls_responses import DescribeLogBackFlowTasksResponse
+from volcengine.tls.tls_exception import TLSException
 
 
 class LogBackFlowContractTest(unittest.TestCase):
@@ -118,18 +119,23 @@ class LogBackFlowContractTest(unittest.TestCase):
             **dict(base, schedule_sql_task_info=LogBackFlowScheduleSqlTaskInfo())
         )
         self.assertFalse(legacy_request.check_validation())
-        self.assertNotIn("ScheduleSqlTaskInfo", legacy_request.get_api_input())
+        with self.assertRaisesRegex(TLSException, "ScheduleSqlTaskInfo"):
+            legacy_request.get_api_input()
 
     def test_describe_uses_string_status_and_etl_task_id(self):
         request = DescribeLogBackFlowTasksRequest(
-            status="RUNFAILED", etl_task_id="etl-task", schedule_sql_task_id="legacy-task"
+            status="RUNFAILED", etl_task_id="etl-task"
         )
 
-        self.assertFalse(request.check_validation())
+        self.assertTrue(request.check_validation())
         params = request.get_api_input()
         self.assertEqual("RUNFAILED", params["Status"])
         self.assertEqual("etl-task", params["ETLTaskId"])
         self.assertNotIn("ScheduleSQLTaskId", params)
+        legacy = DescribeLogBackFlowTasksRequest(etl_task_id="etl-task", schedule_sql_task_id="legacy-task")
+        self.assertFalse(legacy.check_validation())
+        with self.assertRaisesRegex(TLSException, "ScheduleSQLTaskId"):
+            legacy.get_api_input()
 
         self.assertTrue(DescribeLogBackFlowTasksRequest(status="DONE").check_validation())
         self.assertFalse(DescribeLogBackFlowTasksRequest(status="UNKNOWN").check_validation())
@@ -162,7 +168,10 @@ class LogBackFlowContractTest(unittest.TestCase):
             task_id="task", schedule_sql_task_info=LogBackFlowScheduleSqlTaskInfo()
         )
         self.assertFalse(legacy_request.check_validation())
-        self.assertNotIn("ScheduleSqlTaskInfo", legacy_request.get_api_input())
+        with self.assertRaisesRegex(TLSException, "ScheduleSqlTaskInfo"):
+            legacy_request.get_api_input()
+        request.etl_task_info.target_resources[0].role_trn = ""
+        self.assertFalse(request.check_validation())
 
     def test_delete_rejects_empty_task_id(self):
         self.assertFalse(DeleteLogBackFlowTaskRequest(task_id=None).check_validation())

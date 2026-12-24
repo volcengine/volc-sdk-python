@@ -1,10 +1,9 @@
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict
 
 from volcengine.tls.TLSService import TLSService
-from volcengine.tls.log_pb2 import LogGroup, LogGroupList
+from volcengine.tls.log_pb2 import LogGroup
 from volcengine.tls.producer.batch_manager import BatchManager
 from volcengine.tls.producer.batch_semaphore import MemoryLimiter
 from volcengine.tls.producer.producer_model import (
@@ -16,6 +15,8 @@ from volcengine.tls.producer.producer_model import (
     ProducerConfig,
     Result,
     RetryMode,
+    fill_log_time,
+    length_delimited_size,
 )
 from volcengine.tls.producer.retry_queue import RetryQueue
 from volcengine.tls.retry_policy import RetryPolicy
@@ -42,6 +43,7 @@ class LogDispatcher:
         # 初始化批次映射（用普通dict配合锁实现线程安全）
         self.batches: Dict[BatchLog.BatchKey, BatchManager] = {}
         self.batches_mutex = threading.Lock()
+        self.wake_mover = threading.Event()
 
         # 初始化线程池
         self.executor_service = self._create_thread_pool()
@@ -71,7 +73,6 @@ class LogDispatcher:
         )
 
     def start(self) -> None:
-        self.closed = False
         self.LOG.info(f"log dispatcher {self.producer_name} started and client init success")
 
     def close(self) -> None:
@@ -95,10 +96,6 @@ class LogDispatcher:
 
             # 不存在则创建新的并添加
             batch_manager = BatchManager()
-            # 检查是否有其他线程已添加（双重检查）
-            existing = self.batches.get(batch_key)
-            if existing is not None:
-                return existing
             self.batches[batch_key] = batch_manager
             return batch_manager
 
@@ -165,15 +162,7 @@ class LogDispatcher:
         earliest_log_time = None
         latest_log_time = None
         for log in log_group.logs:
-            if log.time <= 0:
-                now_ns = time.time_ns()
-                log.time = int(now_ns // 1_000_000)
-                if self.producer_config.enable_nanosecond and hasattr(log, "TimeNs"):
-                    try:
-                        if not log.HasField("TimeNs"):
-                            log.TimeNs = int(now_ns % 1_000_000)
-                    except ValueError:
-                        log.TimeNs = int(now_ns % 1_000_000)
+            fill_log_time(log, self.producer_config.enable_nanosecond)
             log_count += 1
             normalized_time = log.time
             if log.time < 1e10:
@@ -187,22 +176,7 @@ class LogDispatcher:
             if latest_log_time is None or normalized_time > latest_log_time:
                 latest_log_time = normalized_time
 
-        # 计算批次大小
-        def _varint_len(x: int) -> int:
-            if x < 0:
-                return 10
-            n = 1
-            while x >= (1 << 7):
-                n += 1
-                x >>= 7
-            return n
-
-        def _tag_len(field_number: int) -> int:
-            return _varint_len((field_number << 3) | 2)
-
-        group_size = log_group.ByteSize()
-        log_group_list_groups_field_number = LogGroupList.DESCRIPTOR.fields_by_name["log_groups"].number
-        batch_size = _tag_len(log_group_list_groups_field_number) + _varint_len(group_size) + group_size
+        batch_size = length_delimited_size(log_group.ByteSize())
         try:
             self.producer_config.check_batch_size(batch_size)
         except TLSException:
@@ -211,7 +185,14 @@ class LogDispatcher:
             raise
         circuit_permit_count = 0
 
-        # 添加到批次
+        if not self.memory_limiter.acquire_payload(
+                batch_size, self.producer_config.max_block_ms,
+                generation=stats_token, phase="aggregate"):
+            if stats_on:
+                stats.on_rejected("closed" if self.closed else "memory", token=stats_token)
+            raise TLSException(error_code="MemoryLimitExceeded",
+                               error_message="failed to acquire producer payload memory")
+
         try:
             batch_key = BatchLog.BatchKey(
                 hash_key, topic_id, source, filename,
@@ -220,6 +201,10 @@ class LogDispatcher:
 
             # 同步操作
             with batch_manager.lock:
+                # Close drains this manager under the same lock.
+                if self.closed:
+                    raise TLSException(error_code="AddBatch Error",
+                                       error_message="closed LogDispatcher cannot receive logs anymore")
                 self.add_to_batch_manager(batch_key, log_group, callback, batch_size, batch_manager,
                                           log_count, earliest_log_time, latest_log_time,
                                           circuit_permit_count)
@@ -228,19 +213,18 @@ class LogDispatcher:
                 e, "current_group_owned",
                 getattr(e, "stats_owned", False))
             if not owned:
+                self.memory_limiter.release_payload(batch_size, generation=stats_token, phase="aggregate")
                 self.failure_controller.release_permits(circuit_permit_count)
             if stats_on:
-                # Memory rejection is surfaced as MemoryLimitExceeded from try_add.
-                if getattr(e, "error_code", "") == "MemoryLimitExceeded":
-                    stats.on_rejected("memory", token=stats_token)
-                elif not owned:
-                    stats.on_rejected("internal", token=stats_token)
+                if not owned:
+                    stats.on_rejected("closed" if self.closed else "internal", token=stats_token)
             raise
         except Exception as e:
             owned = getattr(
                 e, "current_group_owned",
                 getattr(e, "stats_owned", False))
             if not owned:
+                self.memory_limiter.release_payload(batch_size, generation=stats_token, phase="aggregate")
                 self.failure_controller.release_permits(circuit_permit_count)
             if stats_on and not owned:
                 stats.on_rejected("internal", token=stats_token)
@@ -254,7 +238,8 @@ class LogDispatcher:
         # 尝试添加到现有批次
         batch_log = batch_manager.batch_log
         if batch_log is not None:
-            success = batch_log.try_add(log_group, batch_size, callback, log_count, earliest_log_time, latest_log_time)
+            success = batch_log.try_add(log_group, batch_size, callback, log_count,
+                                        earliest_log_time, latest_log_time, payload_reserved=True)
             if success:
                 batch_log.add_circuit_permit_count(circuit_permit_count)
                 self._record_group_accepted(
@@ -296,7 +281,7 @@ class LogDispatcher:
         try:
             success = batch_log.try_add(
                 log_group, batch_size, callback, log_count,
-                earliest_log_time, latest_log_time)
+                earliest_log_time, latest_log_time, payload_reserved=True)
         except Exception:
             # A rejected first group never created a logical aggregate batch.
             # Do not retain an empty placeholder that would make the next
@@ -327,6 +312,8 @@ class LogDispatcher:
                 self.retry_queue,
                 self.failure_controller
             )
+        else:
+            self.wake_mover.set()
 
     def _record_group_accepted(self, log_count, new_batch=False, callback=None,
                                token=None):

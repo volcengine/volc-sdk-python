@@ -5,6 +5,7 @@ from __future__ import absolute_import
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 from volcengine.tls._stats.histogram import FixedHistogram, FAST_BOUNDS_MS
@@ -390,8 +391,8 @@ class ProducerRuntimeTest(unittest.TestCase):
         good = _RecordingCallback()
         bad = _RecordingCallback(raise_exc=True)
         batch = BatchLog(BatchLog.BatchKey(None, "topic", None, None), config)
-        batch.try_add(_log_group(1), 32, good)
         batch.try_add(_log_group(1), 32, bad)
+        batch.try_add(_log_group(1), 32, good)
         config.stats_state.on_accepted(logs=2, groups=2)
         config.stats_state.on_callback_pending(2)
         task = SendBatchTask(
@@ -405,6 +406,59 @@ class ProducerRuntimeTest(unittest.TestCase):
         self.assertEqual(snap.callbacks_failure, 1)
         self.assertEqual(
             snap.get("callback_duration_ms").count, 2)
+
+    def test_async_terminal_callbacks_report_first_error_after_settlement(self):
+        first_error = TLSException(error_code="CallbackError", error_message="first callback failed")
+        errors = (first_error, ValueError("second callback failed"))
+
+        for write_error in (None, _tls_error(400)):
+            with self.subTest(write_succeeded=write_error is None):
+                config = _cfg_with_state(metrics_level="core")
+                client = _FakeClient(exception=write_error)
+                batch = BatchLog(BatchLog.BatchKey(None, "topic", None, None), config)
+                callbacks = [_RecordingCallback() for _ in range(3)]
+                with mock.patch.object(callbacks[0], "on_complete", side_effect=errors[0]), \
+                     mock.patch.object(callbacks[1], "on_complete", side_effect=errors[1]):
+                    for callback in callbacks:
+                        batch.try_add(_log_group(1), 32, callback)
+                    config.stats_state.on_accepted(logs=3, groups=3)
+                    config.stats_state.on_callback_pending(3)
+                    retry_queue = RetryQueue()
+                    task = SendBatchTask(batch, config, config.memory_limiter, client, retry_queue, None)
+                    with ThreadPoolExecutor(max_workers=1) as executor:
+                        with self.assertRaises(TLSException) as error:
+                            task.submit(executor).result(timeout=2)
+                    self.assertIs(error.exception, first_error)
+                    callbacks[0].on_complete.assert_called_once()
+                    callbacks[1].on_complete.assert_called_once()
+                self.assertEqual(client.calls, 1)
+                self.assertEqual(len(retry_queue), 0)
+                self.assertEqual(len(callbacks[2].results), 1)
+                self.assertEqual(callbacks[2].results[0].success, write_error is None)
+                snap = config.stats_state.get_stats()
+                self.assertEqual((snap.callbacks_pending, snap.callbacks_failure, snap.callbacks_success), (0, 2, 1))
+                self.assertEqual((snap.owned_logs, snap.memory.accounted_used_bytes), (0, 0))
+
+    def test_callback_error_after_calibration_failure_is_not_a_send_error(self):
+        config = _cfg_with_state(metrics_level="core")
+        batch = BatchLog(BatchLog.BatchKey(None, "topic", None, None), config)
+        callbacks = [_RecordingCallback(raise_exc=True), _RecordingCallback()]
+        for callback in callbacks:
+            batch.try_add(_log_group(1), 1, callback)
+        config.stats_state.on_accepted(logs=2, groups=2)
+        config.stats_state.on_callback_pending(2)
+        retry_queue = RetryQueue()
+        client = _FakeClient()
+        task = SendBatchTask(batch, config, config.memory_limiter, client, retry_queue, None)
+        with mock.patch.object(config.memory_limiter, "acquire_payload", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "callback boom"):
+                task.run()
+        self.assertEqual(client.calls, 0)
+        self.assertEqual(len(retry_queue), 0)
+        self.assertEqual(len(batch.reserved_attempts), 1)
+        self.assertEqual(callbacks[1].results[0].attempts[-1].error_code, "MemoryLimitExceeded")
+        snap = config.stats_state.get_stats()
+        self.assertEqual((snap.owned_logs, snap.memory.accounted_used_bytes), (0, 0))
 
     def test_retry_queue_high_watermark_survives_drain(self):
         producer = TLSProducer(

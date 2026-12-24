@@ -271,6 +271,10 @@ class MemoryLimiter:
         with self._lock:
             return self._used_bytes
 
+    def wait_for_release(self):
+        with self._lock:
+            self._lock.wait_for(lambda: self._used_bytes == 0)
+
     def payload_used(self):
         with self._lock:
             return self._payload_used_bytes

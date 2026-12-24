@@ -18,6 +18,7 @@ class CheckpointManager:
         self.consumer = consumer
         self.consumer_config = consumer.consumer_config
         self.tls_service = consumer.tls_service
+        self.heartbeat_runner = getattr(consumer, "heartbeat_runner", None)
 
         self.checkpoint_info_map = {}
         self.map_lock = rwlock.RWLockFairD()
@@ -97,17 +98,39 @@ class CheckpointManager:
         if stats is not None:
             stats.checkpoint_add(key, token=stats.token())
 
-    def upload_checkpoint(self):
+    def discard_checkpoint(self, shard):
+        key = shard.topic_id + str(shard.shard_id)
         with self.map_lock.gen_wlock():
-            checkpoint_snapshot = self.checkpoint_info_map.copy()
+            pending = self.checkpoint_info_map.get(key)
+            if pending is None or pending.shard_info is not shard:
+                return
+            del self.checkpoint_info_map[key]
+        if self.stats_state is not None:
+            self.stats_state.checkpoint_clear(key, token=self.stats_state.token())
+
+    def upload_checkpoint(self):
+        with self.map_lock.gen_rlock():
+            shard_keys = list(self.checkpoint_info_map)
         project_id = self.consumer_config.project_id
         consumer_group_name = self.consumer_config.consumer_group_name
-        uploaded_checkpoint_map = {}
+        settled_checkpoints = {}
         stats = self.stats_state
 
         try:
-            for key, value in checkpoint_snapshot.items():
-                shard_info = value.shard_info
+            for key in shard_keys:
+                # Read progress at admission. A previous shard's request can
+                # be in flight while this worker finishes more batches.
+                with self.map_lock.gen_rlock():
+                    if self.force_stop:
+                        break
+                    value = self.checkpoint_info_map.get(key)
+                    if value is None:
+                        continue
+                    shard_info = value.shard_info
+                    if (self.heartbeat_runner is not None and not self.heartbeat_runner.can_submit_checkpoint(
+                            shard_info, from_worker=value.from_worker)):
+                        settled_checkpoints[key] = value
+                        continue
                 topic_id = shard_info.topic_id
                 shard_id = shard_info.shard_id
                 checkpoint = value.checkpoint
@@ -142,16 +165,15 @@ class CheckpointManager:
                     if stats is not None:
                         stats.on_checkpoint_flush_end(token=generation)
 
-                uploaded_checkpoint_map[key] = value
+                settled_checkpoints[key] = value
         except Exception:
             self.logger.error("Uploading checkpoint failed.")
             raise
         finally:
             cleared_keys = []
             with self.map_lock.gen_wlock():
-                for key, value in uploaded_checkpoint_map.items():
-                    current = self.checkpoint_info_map.get(key)
-                    if current is not None and value.checkpoint == current.checkpoint:
+                for key, value in settled_checkpoints.items():
+                    if self.checkpoint_info_map.get(key) is value:
                         del self.checkpoint_info_map[key]
                         cleared_keys.append(key)
             if stats is not None:

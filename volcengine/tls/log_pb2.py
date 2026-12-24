@@ -9,12 +9,14 @@ from google.protobuf import reflection as _reflection
 from google.protobuf import symbol_database as _symbol_database
 # @@protoc_insertion_point(imports)
 
-_sym_db = _symbol_database.Default()
+# SDK-local registry permits coexistence with older log.proto descriptors.
+_pool = _descriptor_pool.DescriptorPool()
+_sym_db = _symbol_database.SymbolDatabase(pool=_pool)
 
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\tlog.proto\x12\x02pb\"(\n\nLogContent\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\t\"5\n\x03Log\x12\x0c\n\x04time\x18\x01 \x01(\x03\x12 \n\x08\x63ontents\x18\x02 \x03(\x0b\x32\x0e.pb.LogContent\"$\n\x06LogTag\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\t\"w\n\x08LogGroup\x12\x15\n\x04logs\x18\x01 \x03(\x0b\x32\x07.pb.Log\x12\x0e\n\x06source\x18\x02 \x01(\t\x12\x1c\n\x08log_tags\x18\x03 \x03(\x0b\x32\n.pb.LogTag\x12\x10\n\x08\x66ilename\x18\x04 \x01(\t\x12\x14\n\x0c\x63ontext_flow\x18\x05 \x01(\t\"0\n\x0cLogGroupList\x12 \n\nlog_groups\x18\x01 \x03(\x0b\x32\x0c.pb.LogGroupb\x06proto3')
+DESCRIPTOR = _pool.AddSerializedFile(b'\n\tlog.proto\x12\x02pb"4\n\nLogContent\x12\x10\n\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n\x05value\x18\x02 \x01(\tR\x05value"q\n\x03Log\x12\x12\n\x04time\x18\x01 \x01(\x03R\x04time\x12*\n\x08contents\x18\x02 \x03(\x0b2\x0e.pb.LogContentR\x08contents\x12\x18\n\x06TimeNs\x18\x03 \x01(\x07H\x00R\x06TimeNsB\x10\n\x0eOptionalTimeNs"0\n\x06LogTag\x12\x10\n\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n\x05value\x18\x02 \x01(\tR\x05value"\xa5\x01\n\x08LogGroup\x12\x1b\n\x04logs\x18\x01 \x03(\x0b2\x07.pb.LogR\x04logs\x12\x16\n\x06source\x18\x02 \x01(\tR\x06source\x12%\n\x08log_tags\x18\x03 \x03(\x0b2\n.pb.LogTagR\x07logTags\x12\x1a\n\x08filename\x18\x04 \x01(\tR\x08filename\x12!\n\x0ccontext_flow\x18\x05 \x01(\tR\x0bcontextFlow";\n\x0cLogGroupList\x12+\n\nlog_groups\x18\x01 \x03(\x0b2\x0c.pb.LogGroupR\tlogGroupsb\x06proto3')
 
 
 

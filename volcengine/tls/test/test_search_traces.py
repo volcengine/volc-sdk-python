@@ -46,7 +46,7 @@ class TestSearchTraces(unittest.TestCase):
         """测试 SearchTracesRequest 序列化"""
         trace_instance_id = "test-trace-instance-id"
         query = {
-            "Limit": 10,
+            "Limit": 25,
             "Offset": 0,
             "ServiceName": "test-service"
         }
@@ -68,7 +68,7 @@ class TestSearchTraces(unittest.TestCase):
         api_input = request.get_api_input()
         expected = {
             "TraceInstanceId": trace_instance_id,
-            "Query": {}
+            "Query": {"Limit": 10}
         }
         self.assertEqual(api_input, expected)
 
